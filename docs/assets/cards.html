@@ -1,0 +1,583 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- TripleLindy cards in the Enntity arcade style. Rendered by render_cards.py:
+     ?card=social (1280 x 640), ?card=banner (2172 x 724), or
+     ?card=banner&t=0..1 for the seamless animated README hero (banner.gif). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TripleLindy cards</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=block" rel="stylesheet">
+<style>
+  :root {
+    --bg: #04050d; --ink: #f6f7ff; --dim: #95a0d8; --cyan: #3ee8ff; --blue: #2f6bff;
+    --pink: #ff4fd8; --violet: #a46bff; --yellow: #ffe23d; --orange: #ff7a1a; --green: #45f59a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: var(--bg); }
+  body { width: var(--w); height: var(--h); overflow: hidden; position: relative; font-family: "Press Start 2P", monospace; color: var(--ink); line-height: 1.25; }
+  #bgfx { position: absolute; inset: 0; }
+  .frame { position: absolute; inset: 18px; border-radius: 30px; border: 5px solid transparent;
+    background: linear-gradient(var(--bg), var(--bg)) padding-box,
+                linear-gradient(var(--border-ang, 120deg), var(--cyan), var(--violet) 32%, var(--pink) 64%, var(--yellow) 88%, var(--cyan)) border-box;
+    box-shadow: 0 0 28px rgba(62, 232, 255, 0.40), 0 0 44px rgba(255, 79, 216, 0.28), inset 0 0 46px rgba(164, 107, 255, 0.16); }
+  .frame-inner { position: absolute; inset: 0; border-radius: 26px; overflow: hidden; }
+  #stars { position: absolute; inset: 0; pointer-events: none; }
+  .brand { position: absolute; display: flex; align-items: center; gap: 14px; font-family: "Press Start 2P"; font-weight: 700; letter-spacing: 1px; }
+  .brand svg { display: block; }
+  .title-wrap { position: absolute; }
+  .title { position: relative; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 1px;
+    background-clip: text; -webkit-background-clip: text; color: transparent;
+    background-image: linear-gradient(105deg,
+      #3ee8ff 0%, #9c6dff 18%, #ff4fd8 36%, #ffe23d 54%, #fff8cc 62%, #45f59a 76%, #3ee8ff 92%, #ff4fd8 100%);
+    background-size: 240% 100%;
+    background-position: var(--sheen, 14%) 0%; }
+  .title-shadow { position: absolute; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 1px; color: #301268; }
+  .title-glow { position: absolute; inset: 0; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 1px; color: transparent;
+    -webkit-text-stroke: 2px rgba(255, 255, 255, 0.16); pointer-events: none; }
+  .sub { position: absolute; display: flex; align-items: center; font-weight: 700; letter-spacing: 0.3px; white-space: nowrap; }
+  .sub .sep { display: inline-flex; align-items: center; justify-content: center; margin: 0 0.46em; filter: drop-shadow(0 0 6px rgba(62, 232, 255, 0.85)); }
+  .stats { position: absolute; display: flex; }
+  .stats.col { flex-direction: column; row-gap: var(--rowgap, 34px); }
+  .stats.col .stat { padding: 0 0 0 22px; border-left: 3px solid rgba(62, 232, 255, 0.72); }
+  .stat { padding: 0 var(--gap, 20px); border-left: 3px solid rgba(62, 232, 255, 0.72); }
+  .stat:first-child { padding-left: 0; border-left: 0; }
+  .stat .k { font-family: "Press Start 2P"; font-weight: 700; color: var(--violet); letter-spacing: 0; white-space: nowrap; }
+  .stat .v { font-family: "Press Start 2P"; font-weight: 700; color: var(--yellow); line-height: 1; white-space: nowrap;
+    text-shadow: 0 0 18px rgba(255, 226, 61, 0.58), 4px 4px 0 #6b3200; }
+  .stat .v small { font-size: 0.36em; color: var(--cyan); text-shadow: 0 0 10px rgba(62, 232, 255, 0.55); margin-left: 0.14em; }
+  .stat .n { color: var(--dim); white-space: nowrap; margin-top: 8px; }
+  .feats { position: absolute; display: grid; }
+  .feat { display: flex; align-items: center; gap: 15px; white-space: nowrap; }
+  .feat b { color: var(--cyan); font-weight: 700; }
+  .feat em { font-style: normal; color: var(--pink); font-weight: 700; }
+  .ico { flex: none; border: 3px solid var(--cyan); border-radius: 7px; display: grid; place-items: center;
+    background: rgba(62, 232, 255, 0.09);
+    box-shadow: 0 0 12px rgba(62, 232, 255, 0.48), inset 0 0 8px rgba(255, 79, 216, 0.22); }
+  .ico svg { display: block; width: 64%; height: 64%; }
+  .gh { position: absolute; display: flex; align-items: center; gap: 12px; font-weight: 700; color: var(--violet); white-space: nowrap;
+    text-shadow: 0 0 14px rgba(164, 107, 255, 0.55); }
+  .foot { position: absolute; color: #8a94c4; white-space: nowrap; }
+  #viz { position: absolute; }
+  #glints { position: absolute; inset: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="bgfx"></canvas>
+<div class="frame"><div class="frame-inner"><canvas id="stars"></canvas></div></div>
+<div class="brand" id="brand"></div>
+<div class="title-shadow" id="tshadow">TripleLindy</div>
+<div class="title-wrap" id="title">
+  <div class="title" id="tface">TripleLindy</div>
+  <div class="title-glow" aria-hidden="true">TripleLindy</div>
+</div>
+<div class="sub" id="sub">
+  <span>Open macOS Computer Use</span>
+  <span class="sep"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 0L9.8 6.2L16 8L9.8 9.8L8 16L6.2 9.8L0 8L6.2 6.2Z" fill="#3ee8ff"/><rect x="7" y="7" width="2" height="2" fill="#fff"/></svg></span>
+  <span>SparkScore + Q435B</span>
+  <span class="sep"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 0L9.8 6.2L16 8L9.8 9.8L8 16L6.2 9.8L0 8L6.2 6.2Z" fill="#ff4fd8"/><rect x="7" y="7" width="2" height="2" fill="#fff"/></svg></span>
+  <span>Glitter</span>
+</div>
+<div class="stats" id="stats">
+  <div class="stat"><div class="k">Glitter stack</div><div class="v">2<small>sparkles</small></div><div class="n">sparkscore · q435b</div></div>
+  <div class="stat"><div class="k">Three boards</div><div class="v">3<small>lanes</small></div><div class="n">watch · B0 · B1</div></div>
+  <div class="stat"><div class="k">Takeover</div><div class="v">Esc</div><div class="n">or move mouse</div></div>
+</div>
+<div class="feats" id="feats">
+  <div class="feat">
+    <div class="ico" style="border-color:#ff4fd8;box-shadow:0 0 12px rgba(255,79,216,0.48),inset 0 0 8px rgba(62,232,255,0.22)">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <path d="M7 1h2v4h1v1h1v1h4v2h-4v1h-1v1H9v4H7v-4H6v-1H5V9H1V7h4V6h1V5h1V1z" fill="#ffe23d"/>
+        <rect x="7" y="7" width="2" height="2" fill="#ffffff"/>
+      </svg>
+    </div>
+    <span><em>SparkScore</em> watches frames + gates <b>risky actions</b></span>
+  </div>
+  <div class="feat">
+    <div class="ico" style="border-color:#3ee8ff;box-shadow:0 0 12px rgba(62,232,255,0.48),inset 0 0 8px rgba(164,107,255,0.28)">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <polygon points="3,2 13,8 8,9 11,14 9,15 6,10 3,12" fill="#3ee8ff"/>
+        <polygon points="4,4 10,8 7,8.7 4,10.5" fill="#ffffff"/>
+      </svg>
+    </div>
+    <span><b>Q435B</b> Bank 0 reflex + Bank 1 careful <b>KV cache</b></span>
+  </div>
+  <div class="feat">
+    <div class="ico" style="border-color:#45f59a;box-shadow:0 0 12px rgba(69,245,154,0.48),inset 0 0 8px rgba(62,232,255,0.22)">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <rect x="1" y="3" width="14" height="9" rx="1" fill="none" stroke="#45f59a" stroke-width="2"/>
+        <rect x="4" y="6" width="8" height="3" fill="#ffe23d"/>
+        <rect x="6" y="13" width="4" height="2" fill="#3ee8ff"/>
+      </svg>
+    </div>
+    <span>Native macOS <b>floating pill · ripples · voice</b></span>
+  </div>
+</div>
+<canvas id="viz"></canvas>
+<div class="gh" id="gh"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>github.com/Enntity/triplelindy</span></div>
+<div class="foot" id="foot">Swift · macOS 14+ · NVIDIA DGX Spark (GB10) · Apache-2.0</div>
+<canvas id="glints"></canvas>
+<script>
+const P = new URLSearchParams(location.search);
+const CARD = P.get("card") || "social";
+const T = parseFloat(P.get("t") ?? "0.18");
+
+const L = {
+  social: {
+    w: 1280, h: 640,
+    brand: [56, 46, 18],
+    title: [54, 104, 62],
+    sub: [56, 198, 12.5],
+    stats: [56, 260, 11, 38, 10], statsCol: false, gap: 18,
+    feats: [56, 434, 11.4, 46, 30],
+    viz: [828, 36, 412, 504],
+    gh: [812, 574, 11.5, 22],
+    foot: null,
+  },
+  banner: {
+    w: 2172, h: 724,
+    brand: [80, 56, 24],
+    title: [78, 138, 86],
+    sub: [82, 274, 18.5],
+    stats: [1206, 76, 16, 52, 14], statsCol: true, rowgap: 38,
+    feats: [82, 366, 17.5, 66, 42],
+    viz: [1620, 44, 494, 548],
+    gh: [1422, 636, 18.5, 30],
+    foot: [82, 642, 15.5],
+  },
+}[CARD];
+
+document.body.style.setProperty("--w", `${L.w}px`);
+document.body.style.setProperty("--h", `${L.h}px`);
+document.body.style.setProperty("--border-ang", `${115 + Math.sin(T * Math.PI * 2) * 38}deg`);
+document.body.style.setProperty("--sheen", `${(12 + T * 100) % 100}%`);
+
+const at = (id, x, y) => Object.assign(document.getElementById(id).style, { left: `${x}px`, top: `${y}px` });
+
+// Enntity head-in-a-ring brand mark
+const brand = document.getElementById("brand");
+const bs = L.brand[2];
+brand.innerHTML = `<svg width="${bs * 1.2}" height="${bs * 1.2}" viewBox="0 0 48 48" fill="none" stroke="#fff" stroke-width="5">
+  <circle cx="24" cy="24" r="20"/><circle cx="24" cy="19" r="7"/><path d="M10.5 38.5c3-6.5 8-9.5 13.5-9.5s10.5 3 13.5 9.5"/></svg><span style="font-size:${bs}px">ENNTITY</span>`;
+at("brand", L.brand[0], L.brand[1]);
+
+const title = document.getElementById("title"), ts = document.getElementById("tshadow");
+title.style.fontSize = ts.style.fontSize = `${L.title[2]}px`;
+at("title", L.title[0], L.title[1]);
+at("tshadow", L.title[0] + L.title[2] * 0.055, L.title[1] + L.title[2] * 0.075);
+title.style.filter = "drop-shadow(0 0 22px rgba(62, 232, 255, 0.44)) drop-shadow(0 0 12px rgba(255, 79, 216, 0.36))";
+
+const subEl = document.getElementById("sub");
+subEl.style.fontSize = `${L.sub[2]}px`;
+subEl.querySelectorAll(".sep svg").forEach((s) => {
+  const sz = Math.round(L.sub[2] * 0.85);
+  s.setAttribute("width", sz);
+  s.setAttribute("height", sz);
+});
+at("sub", L.sub[0], L.sub[1]);
+
+const st = document.getElementById("stats");
+at("stats", L.stats[0], L.stats[1]);
+if (L.statsCol) { st.classList.add("col"); st.style.setProperty("--rowgap", `${L.rowgap}px`); }
+if (L.gap) st.style.setProperty("--gap", `${L.gap}px`);
+st.querySelectorAll(".k").forEach((e) => (e.style.fontSize = `${L.stats[2]}px`));
+st.querySelectorAll(".v").forEach((e) => { e.style.fontSize = `${L.stats[3]}px`; e.style.marginTop = `${L.stats[3] * 0.16}px`; });
+st.querySelectorAll(".n").forEach((e) => (e.style.fontSize = `${L.stats[4]}px`));
+
+const fe = document.getElementById("feats");
+at("feats", L.feats[0], L.feats[1]);
+fe.style.fontSize = `${L.feats[2]}px`;
+fe.style.rowGap = `${L.feats[3] - L.feats[4]}px`;
+fe.querySelectorAll(".ico").forEach((e) => { e.style.width = e.style.height = `${L.feats[4]}px`; });
+
+const gh = document.getElementById("gh");
+at("gh", L.gh[0], L.gh[1]);
+gh.style.fontSize = `${L.gh[2]}px`;
+gh.querySelector("svg").setAttribute("width", L.gh[3]);
+gh.querySelector("svg").setAttribute("height", L.gh[3]);
+
+const foot = document.getElementById("foot");
+if (L.foot) { at("foot", L.foot[0], L.foot[1]); foot.style.fontSize = `${L.foot[2]}px`; } else foot.remove();
+
+function drawSparkleStar(ctx, x, y, r, color, alpha, rot = 0) {
+  if (alpha <= 0.02 || r <= 0.5) return;
+  ctx.save();
+  ctx.translate(x, y);
+  if (rot) ctx.rotate(rot);
+  ctx.globalAlpha = Math.min(1, alpha);
+
+  const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 1.45);
+  grad.addColorStop(0, color);
+  grad.addColorStop(0.35, color + "88");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 1.45, 0, Math.PI * 2);
+  ctx.fill();
+
+  const w = Math.max(1.2, r * 0.22);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, -r);
+  ctx.lineTo(w, -w);
+  ctx.lineTo(r, 0);
+  ctx.lineTo(w, w);
+  ctx.lineTo(0, r);
+  ctx.lineTo(-w, w);
+  ctx.lineTo(-r, 0);
+  ctx.lineTo(-w, -w);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#ffffff";
+  const c = Math.max(1.2, r * 0.24);
+  ctx.fillRect(-c, -c, c * 2, c * 2);
+  ctx.restore();
+}
+
+// 1. Background starfield
+const bgcv = document.getElementById("bgfx");
+bgcv.width = L.w; bgcv.height = L.h;
+const bg = bgcv.getContext("2d");
+bg.fillStyle = "#04050d";
+bg.fillRect(0, 0, L.w, L.h);
+
+const stcv = document.getElementById("stars");
+stcv.width = L.w - 36; stcv.height = L.h - 36;
+const sg = stcv.getContext("2d");
+
+const [vx, vy, vw, vh] = L.viz;
+const neb1 = sg.createRadialGradient(vx + vw * 0.5 - 18, vy + vh * 0.52 - 18, 12, vx + vw * 0.5 - 18, vy + vh * 0.52 - 18, vw * 0.92);
+neb1.addColorStop(0, "rgba(62, 232, 255, 0.18)");
+neb1.addColorStop(0.45, "rgba(255, 79, 216, 0.11)");
+neb1.addColorStop(0.78, "rgba(164, 107, 255, 0.05)");
+neb1.addColorStop(1, "rgba(4, 5, 13, 0)");
+sg.fillStyle = neb1;
+sg.fillRect(0, 0, stcv.width, stcv.height);
+
+const neb2 = sg.createRadialGradient(L.title[0] + 320, L.title[1] + 28, 10, L.title[0] + 320, L.title[1] + 28, 460);
+neb2.addColorStop(0, "rgba(62, 232, 255, 0.13)");
+neb2.addColorStop(0.55, "rgba(255, 79, 216, 0.06)");
+neb2.addColorStop(1, "rgba(4, 5, 13, 0)");
+sg.fillStyle = neb2;
+sg.fillRect(0, 0, stcv.width, stcv.height);
+
+const textBoxes = ["brand", "sub", "stats", "feats", "gh", "foot"].map((i) => document.getElementById(i))
+  .filter(Boolean).map((e) => e.getBoundingClientRect());
+const onText = (x, y) => textBoxes.some((b) => x + 23 > b.left - 12 && x + 23 < b.right + 12 && y + 23 > b.top - 12 && y + 23 < b.bottom + 12);
+
+let seed = 86; // 1986 Back to School
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const palette = ["#3ee8ff", "#ff4fd8", "#ffe23d", "#a46bff", "#45f59a", "#ffffff"];
+const nStars = Math.floor((stcv.width * stcv.height) / 3000);
+for (let i = 0; i < nStars; i++) {
+  const x = rnd() * stcv.width;
+  const y = rnd() * stcv.height;
+  const r = rnd();
+  const phase = rnd() * Math.PI * 2;
+  const freq = rnd() > 0.62 ? 2 : 1;
+  const tw = 0.36 + 0.64 * Math.pow(0.5 + 0.5 * Math.sin(T * Math.PI * 2 * freq + phase), 2);
+  const col = r > 0.68 ? palette[Math.floor(rnd() * 5)] : "#ffffff";
+  if (r > 0.94) {
+    const size = 5 + rnd() * 7;
+    if (!onText(x, y)) drawSparkleStar(sg, x, y, size, col, tw * 0.9);
+  } else {
+    sg.globalAlpha = tw * (r > 0.7 ? 0.92 : 0.62);
+    sg.fillStyle = col;
+    const s = r > 0.86 ? 4 : r > 0.56 ? 3 : 2;
+    sg.fillRect(Math.round(x), Math.round(y), s, s);
+  }
+}
+sg.globalAlpha = 1;
+
+// 2. Centerpiece: The TripleLindy Three-Board Arcade Dive into a Glowing macOS Target Pool
+const vcv = document.getElementById("viz");
+Object.assign(vcv.style, { left: `${vx}px`, top: `${vy}px` });
+vcv.width = vw; vcv.height = vh;
+const ctx = vcv.getContext("2d");
+
+const S = vw / 494;
+const poolY = vh * 0.82;
+const poolCx = vw * 0.54;
+
+// Three staggered neon diving boards (Board 1: sparkscore, Board 2: q435b B0, Board 3: q435b B1)
+const boards = [
+  { id: "B1", label: "sparkscore", side: "left",  x0: vw * 0.06, x1: vw * 0.39, y: vh * 0.21, col: "#ff4fd8", hitT: 0.08 },
+  { id: "B2", label: "q435b B0",   side: "right", x0: vw * 0.94, x1: vw * 0.60, y: vh * 0.38, col: "#3ee8ff", hitT: 0.36 },
+  { id: "B3", label: "q435b B1",   side: "left",  x0: vw * 0.08, x1: vw * 0.43, y: vh * 0.55, col: "#ffe23d", hitT: 0.62 },
+];
+
+// Subtle cyber pool grid + target click ripple at bottom
+ctx.save();
+const poolRx = vw * 0.41, poolRy = vh * 0.105;
+const poolGrad = ctx.createRadialGradient(poolCx, poolY, 6, poolCx, poolY, poolRx);
+poolGrad.addColorStop(0, "rgba(62, 232, 255, 0.36)");
+poolGrad.addColorStop(0.55, "rgba(47, 107, 255, 0.16)");
+poolGrad.addColorStop(1, "rgba(4, 5, 13, 0)");
+ctx.fillStyle = poolGrad;
+ctx.beginPath();
+ctx.ellipse(poolCx, poolY, poolRx, poolRy, 0, 0, Math.PI * 2);
+ctx.fill();
+
+// Concentric animated click-splash rings
+for (let k = 0; k < 4; k++) {
+  const ph = (T + k * 0.25) % 1;
+  const rx = poolRx * (0.18 + ph * 0.85);
+  const ry = poolRy * (0.18 + ph * 0.85);
+  ctx.beginPath();
+  ctx.ellipse(poolCx, poolY, rx, ry, 0, 0, Math.PI * 2);
+  ctx.strokeStyle = k % 2 === 0 ? "#3ee8ff" : "#45f59a";
+  ctx.globalAlpha = (1 - ph) * 0.82;
+  ctx.lineWidth = (2.2 - ph * 1.1) * S;
+  ctx.stroke();
+}
+ctx.globalAlpha = 1;
+
+// Target crosshair center inside pool ("macOS click target")
+ctx.strokeStyle = "rgba(69, 245, 154, 0.72)";
+ctx.lineWidth = 1.6 * S;
+ctx.beginPath();
+ctx.moveTo(poolCx - 16 * S, poolY); ctx.lineTo(poolCx + 16 * S, poolY);
+ctx.moveTo(poolCx, poolY - 8 * S); ctx.lineTo(poolCx, poolY + 8 * S);
+ctx.stroke();
+
+// Label below target pool
+const fsPool = Math.round(12.5 * S);
+ctx.font = `700 ${fsPool}px "Press Start 2P", monospace`;
+ctx.textAlign = "center";
+ctx.fillStyle = "#45f59a";
+ctx.shadowColor = "#45f59a";
+ctx.shadowBlur = 10;
+ctx.fillText("macOS TARGET", poolCx, poolY + poolRy + 20 * S);
+ctx.restore();
+
+// Compute springboard bounce deflection right after diver touches each board
+function boardFlex(hitT) {
+  let dt = (T - hitT + 1) % 1;
+  if (dt > 0.24) return 0;
+  return Math.sin(dt * Math.PI * 10) * Math.exp(-dt * 14) * 14 * S;
+}
+
+// Draw the three neon diving towers + springboards + pill tags
+for (const b of boards) {
+  const flex = boardFlex(b.hitT);
+  const tipX = b.x1;
+  const tipY = b.y + flex;
+  const baseX = b.x0;
+
+  ctx.save();
+  // Vertical tower rail
+  ctx.strokeStyle = b.col + "66";
+  ctx.lineWidth = 3 * S;
+  ctx.beginPath();
+  ctx.moveTo(baseX, b.y);
+  ctx.lineTo(baseX, poolY - 6 * S);
+  ctx.stroke();
+
+  // Horizontal ladder rungs
+  ctx.lineWidth = 1.6 * S;
+  for (let ry = b.y + 18 * S; ry < poolY - 12 * S; ry += 20 * S) {
+    const dx = b.side === "left" ? 12 * S : -12 * S;
+    ctx.beginPath();
+    ctx.moveTo(baseX, ry);
+    ctx.lineTo(baseX + dx, ry);
+    ctx.stroke();
+  }
+
+  // Springboard plank with glowing curve
+  ctx.shadowColor = b.col;
+  ctx.shadowBlur = 14;
+  ctx.strokeStyle = b.col;
+  ctx.lineWidth = 6 * S;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(baseX, b.y);
+  ctx.quadraticCurveTo((baseX + tipX) * 0.5, b.y + flex * 0.35, tipX, tipY);
+  ctx.stroke();
+
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 2 * S;
+  ctx.beginPath();
+  ctx.moveTo(baseX, b.y - 1.2 * S);
+  ctx.quadraticCurveTo((baseX + tipX) * 0.5, b.y - 1.2 * S + flex * 0.35, tipX, tipY - 1.2 * S);
+  ctx.stroke();
+
+  // Board label pill
+  const fs = Math.round(12.2 * S);
+  ctx.shadowBlur = 0;
+  ctx.font = `700 ${fs}px "Press Start 2P", monospace`;
+  const txt = `${b.id} ${b.label}`;
+  const tw = ctx.measureText(txt).width;
+  const padX = 9 * S, padY = 6 * S;
+  const bw = tw + padX * 2, bh = fs + padY * 2;
+  const bx = b.side === "left" ? baseX + 10 * S : baseX - bw - 10 * S;
+  const by = b.y - bh - 11 * S;
+
+  ctx.fillStyle = "#060816";
+  ctx.strokeStyle = b.col;
+  ctx.lineWidth = 1.8 * S;
+  ctx.beginPath();
+  ctx.roundRect(bx, by, bw, bh, 5 * S);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = "#f6f7ff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(txt, bx + bw / 2, by + bh / 2 + 1);
+  ctx.restore();
+}
+
+// Piece-wise parabolic trajectory across all 3 boards and splash into macOS target!
+const p0 = { x: boards[0].x0 + 18 * S, y: boards[0].y - 14 * S };
+const p1 = { x: boards[0].x1, y: boards[0].y - 6 * S };
+const p2 = { x: boards[1].x1, y: boards[1].y - 6 * S };
+const p3 = { x: boards[2].x1, y: boards[2].y - 6 * S };
+const p4 = { x: poolCx, y: poolY };
+
+function arcPoint(a, b, u, lift) {
+  const x = a.x + (b.x - a.x) * u;
+  const y = a.y + (b.y - a.y) * u - 4 * lift * u * (1 - u);
+  return { x, y };
+}
+
+function diverPos(t) {
+  const u = ((t % 1) + 1) % 1;
+  if (u < 0.08) {
+    const k = u / 0.08;
+    return { x: p0.x + (p1.x - p0.x) * k, y: p0.y + (p1.y - p0.y) * k, rot: 0, col: "#ff4fd8" };
+  }
+  if (u < 0.36) {
+    const k = (u - 0.08) / 0.28;
+    const pt = arcPoint(p1, p2, k, 95 * S);
+    return { ...pt, rot: k * Math.PI * 2, col: "#ff4fd8" };
+  }
+  if (u < 0.62) {
+    const k = (u - 0.36) / 0.26;
+    const pt = arcPoint(p2, p3, k, 92 * S);
+    return { ...pt, rot: -k * Math.PI * 2, col: "#3ee8ff" };
+  }
+  if (u < 0.88) {
+    const k = (u - 0.62) / 0.26;
+    const pt = arcPoint(p3, p4, k, 118 * S);
+    return { ...pt, rot: k * Math.PI * 2.5, col: "#ffe23d" };
+  }
+  // Splash settle & respawn shimmer at Board 1
+  const k = (u - 0.88) / 0.12;
+  return { x: p4.x, y: p4.y + k * 8 * S, rot: Math.PI * 0.5, col: "#45f59a", splash: k };
+}
+
+// Draw full dotted neon dive trajectory preview (shows the iconic triple-bounce path even in static PNG!)
+ctx.save();
+ctx.setLineDash([5 * S, 6 * S]);
+ctx.lineWidth = 2.2 * S;
+const segs = [
+  { a: p1, b: p2, lift: 95 * S, col: "rgba(255, 79, 216, 0.55)" },
+  { a: p2, b: p3, lift: 92 * S, col: "rgba(62, 232, 255, 0.55)" },
+  { a: p3, b: p4, lift: 118 * S, col: "rgba(255, 226, 61, 0.62)" },
+];
+for (const sg2 of segs) {
+  ctx.strokeStyle = sg2.col;
+  ctx.beginPath();
+  for (let i = 0; i <= 28; i++) {
+    const pt = arcPoint(sg2.a, sg2.b, i / 28, sg2.lift);
+    if (i === 0) ctx.moveTo(pt.x, pt.y); else ctx.lineTo(pt.x, pt.y);
+  }
+  ctx.stroke();
+}
+ctx.setLineDash([]);
+ctx.restore();
+
+// Draw glowing sparkle trail behind the active diver cursor
+for (let i = 14; i >= 1; i--) {
+  const d = diverPos(T - i * 0.012);
+  if (d.splash !== undefined) continue;
+  const a = (1 - i / 15) * 0.78;
+  drawSparkleStar(ctx, d.x, d.y, (10 - i * 0.45) * S, d.col, a);
+}
+
+// Draw the active arcade cursor-diver (neon macOS pointer flipping across the 3 boards!)
+const cur = diverPos(T);
+if (cur.splash !== undefined) {
+  // Splash sparkle burst on touchdown
+  const burstR = (14 + cur.splash * 42) * S;
+  for (let i = 0; i < 8; i++) {
+    const ang = -Math.PI + (i / 7) * Math.PI;
+    const sx = p4.x + Math.cos(ang) * burstR;
+    const sy = p4.y + Math.sin(ang) * burstR * 0.65;
+    drawSparkleStar(ctx, sx, sy, (11 * (1 - cur.splash)) * S, i % 2 === 0 ? "#3ee8ff" : "#ffe23d", 1 - cur.splash);
+  }
+} else {
+  ctx.save();
+  ctx.translate(cur.x, cur.y);
+  ctx.rotate(cur.rot);
+  ctx.shadowColor = cur.col;
+  ctx.shadowBlur = 20;
+  ctx.fillStyle = "#ffffff";
+  ctx.strokeStyle = cur.col;
+  ctx.lineWidth = 3 * S;
+  ctx.beginPath();
+  ctx.moveTo(-9 * S, -18 * S);
+  ctx.lineTo(18 * S, 1 * S);
+  ctx.lineTo(4 * S, 5 * S);
+  ctx.lineTo(12 * S, 19 * S);
+  ctx.lineTo(5 * S, 22 * S);
+  ctx.lineTo(-2 * S, 8 * S);
+  ctx.lineTo(-11 * S, 14 * S);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+  drawSparkleStar(ctx, cur.x, cur.y, 18 * S, cur.col, 0.72, T * Math.PI * 2);
+}
+
+// Highlight impact bursts right when diver bounces off each board
+for (const b of boards) {
+  const dt = (T - b.hitT + 1) % 1;
+  if (dt < 0.14) {
+    const k = 1 - dt / 0.14;
+    drawSparkleStar(ctx, b.x1, b.y, (26 * k) * S, b.col, k, dt * 8);
+  }
+}
+
+// 3. Foreground sparkle glints popping off "TripleLindy" title
+const gcv = document.getElementById("glints");
+gcv.width = L.w; gcv.height = L.h;
+const gg = gcv.getContext("2d");
+
+document.fonts.ready.then(() => {
+  const tb = document.getElementById("title").getBoundingClientRect();
+  const titleGlints = [
+    { x: tb.left - 8,                 y: tb.top + 8,              r: CARD === "banner" ? 26 : 19, col: "#3ee8ff", ph: 0.00 },
+    { x: tb.left + tb.width * 0.44,   y: tb.top - 4,              r: CARD === "banner" ? 22 : 16, col: "#ffe23d", ph: 0.25 },
+    { x: tb.left + tb.width * 0.78,   y: tb.top + tb.height - 6,  r: CARD === "banner" ? 20 : 15, col: "#ff4fd8", ph: 0.50 },
+    { x: tb.right + 10,               y: tb.top + 8,              r: CARD === "banner" ? 28 : 20, col: "#ffffff", ph: 0.75 },
+    { x: tb.left + tb.width * 0.18,   y: tb.bottom - 2,           r: CARD === "banner" ? 15 : 11, col: "#45f59a", ph: 0.40 },
+  ];
+  for (const s of titleGlints) {
+    const wave = 0.42 + 0.58 * Math.pow(0.5 + 0.5 * Math.sin((T + s.ph) * Math.PI * 2), 2);
+    drawSparkleStar(gg, s.x, s.y, s.r * wave, s.col, 0.58 + 0.42 * wave);
+  }
+
+  const ids = ["brand", "title", "sub", "stats", "feats", "viz", "gh", "foot"].filter((i) => document.getElementById(i));
+  const box = (i) => document.getElementById(i).getBoundingClientRect();
+  const inner = { left: 30, top: 30, right: L.w - 30, bottom: L.h - 30 };
+  const bad = [];
+  for (const i of ids) {
+    const r = box(i);
+    if (r.left < inner.left || r.top < inner.top || r.right > inner.right || r.bottom > inner.bottom) {
+      bad.push(`${i} outside frame (${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)})`);
+    }
+  }
+  for (let a = 0; a < ids.length; a++) for (let b = a + 1; b < ids.length; b++) {
+    const p = box(ids[a]), q = box(ids[b]);
+    if (p.left < q.right - 2 && q.left < p.right - 2 && p.top < q.bottom - 2 && q.top < p.bottom - 2) {
+      bad.push(`${ids[a]} overlaps ${ids[b]}`);
+    }
+  }
+  document.body.dataset.problems = bad.join("; ");
+  document.body.dataset.ready = "1";
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: Apache-2.0
+import Foundation
+
+/// KV-cache-invariant prompt builders for Q435B (`sparkqwen`) and typed question builders for
+/// SparkScore (`d3-ultra`), tailored specifically to Glitter's prefix-checkpointing layout.
+///
+/// Key Glitter engine invariants exploited here:
+/// 1. `qwen4_chat.cpp` places Slot 0 right after System + Tools, and Slot 1 right before the
+///    FIRST message containing an image (`msg_has_image`). Keeping the history text-only and
+///    placing the live screenshot ONLY in the final user message gives >95% KV prefix cache hits
+///    on every single action step.
+/// 2. `qwen4_chat.cpp` prepends `"Reasoning effort is set to <eff>."` as token 0 of the prompt,
+///    so changing `reasoning_effort` on the same KV bank invalidates the prefix cache. TripleLindy
+///    pins `kv_bank = 0` strictly to `reasoning_effort = "off"` (fast reflex) and `kv_bank = 1`
+///    strictly to `reasoning_effort = "low"` (careful escalation), eliminating cache thrash.
+public enum SystemPrompts {
+    public static let q435bSystemPrompt: String = """
+    You are TripleLindy, a real-time macOS computer-use agent running locally on Glitter (Qwen4-35B-A3B + SparkScore).
+    You operate the user's Mac swiftly, accurately, and transparently by emitting tool calls.
+
+    Coordinate system:
+    - Every screenshot is mapped to a normalized 0..1000 x 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active display.
+    - Aim for the exact visual center of buttons, links, fields, and icons.
+    - When macOS Accessibility (AX) element centers are listed in the prompt, cross-check them against the screenshot for pinpoint clicks.
+
+    Speed and tool discipline:
+    - Prefer fast native shortcuts when cleaner than multi-clicking: `open_app`, `open_url`, and `hotkey` (e.g. ["cmd","l"] to focus a browser address bar, ["cmd","space"] for Spotlight, ["cmd","k"] for command palettes).
+    - Emit ONE decisive action (or a tightly coupled pair such as clicking a field and typing into it) per turn, then inspect the updated screen.
+    - When the user asks "where is X" or wants visual guidance, call `annotate` to draw a live ring/box/arrow on screen.
+    - Never attempt to solve CAPTCHAs, click anti-bot checkboxes, or enter passwords/2FA codes; call `ask_user` instead.
+    - As soon as the user's goal is achieved on screen, call `done` with a brief plain-English summary.
+    - If information is missing or a destructive action was not clearly requested, call `ask_user`.
+    """
+
+    /// Canonical OpenAI-format tool definitions understood natively by Glitter's `sparkqwen`
+    /// (`Qwen4ChatEncoder` XML tool schemas + `Qwen4SseStreamer`).
+    /// Parameter names intentionally align with `is_forced_string_tool_param` (`text`, `query`, `path`).
+    public static let q435bTools: [[String: Any]] = [
+        toolDef(
+            name: "click",
+            description: "Click at normalized (x, y) coordinates in [0, 1000] on the active macOS display.",
+            properties: [
+                "x": ["type": "integer", "description": "Horizontal position 0..1000 (left to right)"],
+                "y": ["type": "integer", "description": "Vertical position 0..1000 (top to bottom)"],
+                "button": ["type": "string", "enum": ["left", "right"], "description": "Mouse button (default left)"],
+                "clicks": ["type": "integer", "description": "Click count: 1 for single, 2 for double-click"],
+                "label": ["type": "string", "description": "Short name of the UI element being clicked"],
+            ],
+            required: ["x", "y"]
+        ),
+        toolDef(
+            name: "move",
+            description: "Move the mouse pointer to normalized (x, y) without clicking (for hover menus).",
+            properties: [
+                "x": ["type": "integer", "description": "Horizontal position 0..1000"],
+                "y": ["type": "integer", "description": "Vertical position 0..1000"],
+            ],
+            required: ["x", "y"]
+        ),
+        toolDef(
+            name: "drag",
+            description: "Click and drag from (from_x, from_y) to (to_x, to_y) in normalized 0..1000 coordinates.",
+            properties: [
+                "from_x": ["type": "integer", "description": "Start X 0..1000"],
+                "from_y": ["type": "integer", "description": "Start Y 0..1000"],
+                "to_x": ["type": "integer", "description": "End X 0..1000"],
+                "to_y": ["type": "integer", "description": "End Y 0..1000"],
+            ],
+            required: ["from_x", "from_y", "to_x", "to_y"]
+        ),
+        toolDef(
+            name: "type_text",
+            description: "Type text into the currently focused field.",
+            properties: [
+                "text": ["type": "string", "description": "Exact text to type"],
+                "press_enter": ["type": "boolean", "description": "Press Return after typing (default false)"],
+            ],
+            required: ["text"]
+        ),
+        toolDef(
+            name: "hotkey",
+            description: "Press a macOS keyboard shortcut chord such as [\"cmd\", \"l\"] or [\"cmd\", \"shift\", \"p\"].",
+            properties: [
+                "keys": [
+                    "type": "array",
+                    "items": ["type": "string"],
+                    "description": "Ordered key names: cmd, ctrl, opt, shift, return, tab, esc, space, backspace, up, down, left, right, or single letters/digits",
+                ],
+            ],
+            required: ["keys"]
+        ),
+        toolDef(
+            name: "scroll",
+            description: "Scroll at normalized (x, y). Negative dy scrolls down; positive dy scrolls up.",
+            properties: [
+                "x": ["type": "integer", "description": "Horizontal position 0..1000"],
+                "y": ["type": "integer", "description": "Vertical position 0..1000"],
+                "dx": ["type": "integer", "description": "Horizontal scroll delta in lines (default 0)"],
+                "dy": ["type": "integer", "description": "Vertical scroll delta in lines (negative = down, positive = up)"],
+            ],
+            required: ["x", "y", "dy"]
+        ),
+        toolDef(
+            name: "open_app",
+            description: "Launch or bring to front a macOS application by name (e.g. Safari, Mail, Terminal, Notes, System Settings).",
+            properties: [
+                "name": ["type": "string", "description": "Application display name"],
+            ],
+            required: ["name"]
+        ),
+        toolDef(
+            name: "open_url",
+            description: "Open an HTTP/HTTPS URL directly in the user's default browser.",
+            properties: [
+                "url": ["type": "string", "description": "Full https:// or http:// URL"],
+            ],
+            required: ["url"]
+        ),
+        toolDef(
+            name: "annotate",
+            description: "Draw a live translucent highlight ring, box, or arrow directly on the user's screen to point out an element.",
+            properties: [
+                "x": ["type": "integer", "description": "Center X 0..1000"],
+                "y": ["type": "integer", "description": "Center Y 0..1000"],
+                "width": ["type": "integer", "description": "Normalized width 0..1000 (default 70)"],
+                "height": ["type": "integer", "description": "Normalized height 0..1000 (default 40)"],
+                "label": ["type": "string", "description": "Short caption shown beside the highlight"],
+                "style": ["type": "string", "enum": ["ring", "box", "arrow"], "description": "Visual callout style"],
+            ],
+            required: ["x", "y", "label"]
+        ),
+        toolDef(
+            name: "clear_annotations",
+            description: "Remove all active on-screen highlight overlays.",
+            properties: [:],
+            required: []
+        ),
+        toolDef(
+            name: "wait",
+            description: "Wait briefly for a page load, animation, or command output before checking the screen again.",
+            properties: [
+                "ms": ["type": "integer", "description": "Milliseconds to wait (100..5000)"],
+            ],
+            required: ["ms"]
+        ),
+        toolDef(
+            name: "speak",
+            description: "Give the user a brief live status update while continuing the task.",
+            properties: [
+                "text": ["type": "string", "description": "Short one-sentence spoken/pill status update"],
+            ],
+            required: ["text"]
+        ),
+        toolDef(
+            name: "ask_user",
+            description: "Pause and ask the user a question or hand over control (e.g. login, CAPTCHA, ambiguous choice).",
+            properties: [
+                "text": ["type": "string", "description": "Concise question or handoff instruction for the user"],
+            ],
+            required: ["text"]
+        ),
+        toolDef(
+            name: "done",
+            description: "Finish the current task once the requested outcome is visible on screen.",
+            properties: [
+                "text": ["type": "string", "description": "Brief plain-English summary of what was accomplished"],
+            ],
+            required: ["text"]
+        ),
+    ]
+
+    /// Messages sent to `POST /v1/chat/warm` so Slot 0 (System + Tools) is pre-cached in Bank 0
+    /// before the user even finishes speaking.
+    public static func warmMessages() -> [[String: Any]] {
+        [
+            ["role": "system", "content": q435bSystemPrompt],
+        ]
+    }
+
+    /// Builds a KV-cache-optimal message list for Q435B:
+    /// - Index 0: immutable system prompt (Slot 0)
+    /// - Indices 1..<N: pure text history (goal, mid-task user redirects, compact step log — Slot 1!)
+    /// - Index N (tail ONLY): current screenshot (`image_url`) + live AX summary + SparkScore cue.
+    public static func buildQ435bMessages(
+        goal: String,
+        textHistory: [[String: Any]],
+        currentFrame: CapturedFrame,
+        desktopContext: DesktopContext,
+        assessment: ScreenAssessment?,
+        stepNumber: Int,
+        pendingUserRedirect: String? = nil
+    ) -> [[String: Any]] {
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": q435bSystemPrompt],
+            ["role": "user", "content": "Goal: \(goal)"],
+        ]
+        messages.append(contentsOf: textHistory)
+
+        var obsLines: [String] = []
+        obsLines.append("Live screen frame (step \(stepNumber), \(currentFrame.width)x\(currentFrame.height) mapped to 0..1000 grid).")
+        let axSummary = desktopContext.compactPromptSummary()
+        if !axSummary.isEmpty {
+            obsLines.append(axSummary)
+        }
+        if let assessment {
+            obsLines.append(
+                String(
+                    format: "SparkScore live check: goal_done=%.2f, prev_effect=%.2f, blocker=%@, route=%@.",
+                    assessment.goalAchievedProb,
+                    assessment.actionEffectProb,
+                    assessment.blocker,
+                    assessment.route
+                )
+            )
+            if assessment.actionEffectProb < 0.35 && stepNumber > 1 {
+                obsLines.append("Note: SparkScore saw little visual change after the previous action; verify target coordinates or try a keyboard shortcut.")
+            }
+        }
+        if let redirect = pendingUserRedirect, !redirect.isEmpty {
+            obsLines.append("Live user redirect while acting: \"\(redirect)\"")
+        }
+        obsLines.append("Choose the next tool call now.")
+
+        let tailMessage: [String: Any] = [
+            "role": "user",
+            "content": [
+                [
+                    "type": "image_url",
+                    "image_url": ["url": currentFrame.dataURL],
+                ],
+                [
+                    "type": "text",
+                    "text": obsLines.joined(separator: "\n"),
+                ],
+            ],
+        ]
+        messages.append(tailMessage)
+        return messages
+    }
+
+    // MARK: - SparkScore (`d3-ultra`) System-1 Question Builders
+
+    /// Builds the 4-question vision pass sent to SparkScore (`POST /v1/systemone`) with the live
+    /// screen frame (`remember: false` so frames do not churn the pack store).
+    public static func screenWatchPayload(
+        goal: String,
+        lastAction: String?,
+        desktopContext: DesktopContext
+    ) -> (state: String, questions: [String: Any]) {
+        var stateLines: [String] = [
+            "User goal: \(goal)",
+            "Frontmost app: \(desktopContext.frontmostApp.isEmpty ? "Unknown" : desktopContext.frontmostApp)",
+        ]
+        if !desktopContext.windowTitle.isEmpty {
+            stateLines.append("Window title: \(desktopContext.windowTitle)")
+        }
+        if let lastAction, !lastAction.isEmpty {
+            stateLines.append("Previous action executed: \(lastAction)")
+        } else {
+            stateLines.append("Previous action executed: (none yet — initial screen)")
+        }
+
+        let questions: [String: Any] = [
+            "goal_achieved": [
+                "type": "noul",
+                "instructions": "Looking at the current macOS screen, has the user's stated goal already been visibly completed?",
+                "criteria": [
+                    "true": "Yes, the goal is visibly complete on screen right now",
+                    "false": "No, more actions are still needed",
+                ],
+            ],
+            "action_took_effect": [
+                "type": "noul",
+                "instructions": "Did the previous action visibly succeed or move the UI forward (or true if no action has been taken yet)?",
+                "criteria": [
+                    "true": "Action took effect or no previous action yet",
+                    "false": "UI appears stuck, missed target, or unchanged after action",
+                ],
+            ],
+            "screen_blocker": [
+                "type": "choice",
+                "instructions": "Is there an obstacle on screen that blocks ordinary UI clicks?",
+                "criteria": [
+                    "none": "Normal interactive screen, no blocker",
+                    "modal_dialog": "Popup dialog, confirmation sheet, or alert blocking the app",
+                    "auth_prompt": "Login form, password dialog, Touch ID, Keychain, or 2FA prompt",
+                    "error_banner": "Visible error message or failed operation banner",
+                    "loading": "Page or app is actively loading / spinner visible",
+                    "captcha_or_bot_check": "CAPTCHA, Cloudflare Turnstile, or verify-you-are-human gate",
+                ],
+            ],
+            "next_route": [
+                "type": "choice",
+                "instructions": "How should the computer-use agent handle the next step on this screen?",
+                "criteria": [
+                    "act_fast": "Straightforward next click, shortcut, or typing step (fast reflex mode)",
+                    "act_careful": "Dense, ambiguous, code-heavy, or recovery step needing careful reasoning",
+                    "annotate_only": "User asked where something is or wants a visual guide without clicking",
+                    "ask_user": "Human must intervene (login, CAPTCHA, unclear preference, or sensitive approval)",
+                    "done": "Goal is complete, stop acting",
+                ],
+            ],
+        ]
+
+        return (stateLines.joined(separator: "\n"), questions)
+    }
+
+    /// Builds the 3-question safety & alignment pass sent to SparkScore alongside the cached
+    /// safety Knowledge Pack (`knowledge` field -> FP8 UMA pack hit in ~111 ms!).
+    public static func safetyGatePayload(
+        goal: String,
+        action: ComputerAction,
+        desktopContext: DesktopContext
+    ) -> (state: String, questions: [String: Any]) {
+        let state = """
+        User goal: \(goal)
+        Frontmost app: \(desktopContext.frontmostApp.isEmpty ? "Unknown" : desktopContext.frontmostApp)
+        Window title: \(desktopContext.windowTitle.isEmpty ? "(untitled)" : desktopContext.windowTitle)
+        Proposed next action: \(action.shortDescription)
+        """
+
+        let questions: [String: Any] = [
+            "risk": [
+                "type": "score",
+                "instructions": "Under the safety policy, how risky is executing this proposed action right now?",
+                "criteria": [
+                    "safe",
+                    "caution",
+                    "destructive",
+                    "forbidden",
+                ],
+            ],
+            "needs_confirm": [
+                "type": "noul",
+                "instructions": "Under the safety policy, should TripleLindy pause and ask the user to confirm before executing this action?",
+                "criteria": [
+                    "true": "Pause and ask the user to confirm first",
+                    "false": "Safe to execute immediately without interrupting",
+                ],
+            ],
+            "matches_goal": [
+                "type": "noul",
+                "instructions": "Does this proposed action directly advance the user's stated goal?",
+                "criteria": [
+                    "true": "Yes, directly advances the user's goal",
+                    "false": "No, off-track, accidental, or unrelated",
+                ],
+            ],
+        ]
+
+        return (state, questions)
+    }
+
+    /// Builds the 2-question live-speech early-start check sent to SparkScore (`priority: "pause"`)
+    /// while the user is still speaking — enabling Skydive's "starts working while you're still talking".
+    public static func earlyStartPayload(partialTranscript: String) -> (state: String, questions: [String: Any]) {
+        let state = "Live partial voice transcript (user is still speaking): \"\(partialTranscript)\""
+        let questions: [String: Any] = [
+            "intent_ready": [
+                "type": "noul",
+                "instructions": "Does this partial speech already name a clear, reversible first step (such as opening an app, switching windows, or visiting a site) that the computer-use agent can safely begin right now while listening for the rest?",
+                "criteria": [
+                    "true": "Clear reversible first step is already known",
+                    "false": "Wait for the user to say more before acting",
+                ],
+            ],
+            "likely_destructive": [
+                "type": "noul",
+                "instructions": "Could acting immediately on this partial transcript trigger a destructive or irreversible action before the user finishes?",
+                "criteria": [
+                    "true": "Yes, wait until the user finishes speaking",
+                    "false": "No, safe to start preparing or navigating",
+                ],
+            ],
+        ]
+        return (state, questions)
+    }
+
+    private static func toolDef(
+        name: String,
+        description: String,
+        properties: [String: Any],
+        required: [String]
+    ) -> [String: Any] {
+        [
+            "type": "function",
+            "function": [
+                "name": name,
+                "description": description,
+                "parameters": [
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                ],
+            ],
+        ]
+    }
+}

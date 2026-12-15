@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+TripleLindy.app/
+packs/
+.env

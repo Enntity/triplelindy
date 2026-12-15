@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+# TripleLindy single-Spark Glitter stack (sparkscore + q435b).
+#
+# First run:
+#   docker compose -f spark/docker-compose.yml run --rm install
+#   docker compose -f spark/docker-compose.yml up -d glitter
+
+services:
+  install:
+    build:
+      context: .
+      dockerfile: Dockerfile.glitter
+    profiles: ["install"]
+    volumes:
+      - ${TRIPLELINDY_PACKS_DIR:-../packs}:/packs:rw
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        glitter install sparkscore qwen4 --dir /packs && \
+        python3 -c '
+        import json, pathlib
+        root = pathlib.Path("/packs")
+        sc = next(p.parent.name for p in root.glob("*/sparkle.json") if "sparkscore" in json.loads(p.read_text()).get("arch", ""))
+        q4 = next(p.parent.name for p in root.glob("*/sparkle.json") if json.loads(p.read_text()).get("arch", "") in ("sparkqwen", "qwen4"))
+        (root / "triplelindy-bundle.json").write_text(json.dumps({"schema": "glitter.bundle.v1", "name": "triplelindy", "profile": "triplelindy", "sparkles": [sc, q4]}, indent=2) + "\n")
+        print("Wrote /packs/triplelindy-bundle.json:", sc, q4)
+        '
+
+  glitter:
+    build:
+      context: .
+      dockerfile: Dockerfile.glitter
+    container_name: triplelindy-glitter
+    restart: unless-stopped
+    gpus: all
+    ipc: host
+    network_mode: host
+    volumes:
+      - ${TRIPLELINDY_PACKS_DIR:-../packs}:/packs:rw
+    command:
+      - glitter
+      - serve-presence
+      - --bundle
+      - /packs/triplelindy-bundle.json
+      - --host
+      - "${TRIPLELINDY_BIND:-0.0.0.0}"
+      - --port
+      - "${TRIPLELINDY_PORT:-8791}"
+      - --headroom-gib
+      - "${TRIPLELINDY_HEADROOM_GIB:-4}"

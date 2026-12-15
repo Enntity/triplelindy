@@ -1,0 +1,40 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift test
+        run: swift test
+      - name: Build CLI and App
+        run: swift build
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: bash -n spark/start-spark.sh tools/build-app.sh
+      - name: Python syntax
+        run: python3 -m py_compile tools/mock_glitter.py tools/bench_glitter.py docs/assets/render_cards.py
+      - name: Mock Glitter loopback smoke test
+        run: |
+          python3 tools/mock_glitter.py --port 18791 --latency-scale 0.05 >/tmp/mock.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:18791/health >/dev/null && break
+            sleep 0.1
+          done
+          python3 tools/bench_glitter.py --url http://127.0.0.1:18791 --runs 2

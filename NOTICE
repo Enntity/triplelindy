@@ -1,0 +1,17 @@
+TripleLindy
+Copyright 2026 Enntity Labs
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+TripleLindy is an open-source macOS computer-use client and deployment stack
+built for Enntity/glitter (Apache-2.0) using two Glitter Sparkles:
+- sparkscore (d3-ultra 27B NVFP4 + ViT, model by the vLLM Semantic Router team, Apache-2.0)
+- q435b / sparkqwen (Qwen4-35B-A3B NVFP4/MXFP8 + DFlash2 + ViT)
+
+No model weights are distributed in this repository. Packs fetched by
+`glitter install` carry their upstream licenses inside each pack folder.
+
+The card renderer (docs/assets/cards.html) loads Press Start 2P from Google
+Fonts (SIL Open Font License 1.1); no font files are included.
+
+TripleLindy is not affiliated with OpenAI or Orion Pictures. "Skydive" is
+OpenAI's product name referenced only for context.

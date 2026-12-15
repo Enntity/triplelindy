@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use TripleLindy, please cite it as below, and cite Enntity/glitter and the underlying model authors."
+title: "TripleLindy: open-source real-time macOS computer use on Glitter (SparkScore + Q435B)"
+authors:
+  - name: "Enntity Labs"
+repository-code: "https://github.com/Enntity/triplelindy"
+license: Apache-2.0
+date-released: 2026-12-15
+keywords: [computer-use, macos, glitter, sparkscore, qwen4, dgx-spark, swift]

@@ -1,0 +1,10 @@
+{
+  "schema": "glitter.bundle.v1",
+  "name": "triplelindy",
+  "profile": "triplelindy",
+  "description": "TripleLindy two-Sparkle desktop control stack: SparkScore (d3-ultra 27B NVFP4 + ViT) and Q435B (Qwen4-35B-A3B NVFP4/MXFP8 + DFlash2 + ViT) in one Glitter process.",
+  "sparkles": [
+    "d3-ultra-nvfp4",
+    "qwen4-35b-a3b-nvfp4"
+  ]
+}
