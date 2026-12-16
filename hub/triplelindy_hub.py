@@ -954,8 +954,10 @@ class TripleLindyHub:
                 blocker = ans.get("screen_blocker", {}).get("choice", "none")
                 if speed_mode == "balanced" and (route == "act_careful" or blocker in ("error_banner", "modal_dialog") or consecutive_no_effect >= 1):
                     want_careful = True
-                elif speed_mode == "turbo" and ((route == "act_careful" and route_conf >= 0.65) or consecutive_no_effect >= 2):
+                elif speed_mode == "turbo" and ((route == "act_careful" and route_conf >= 0.65) or consecutive_no_effect >= 1):
                     want_careful = True
+            elif speed_mode in ("turbo", "balanced") and consecutive_no_effect >= 1:
+                want_careful = True
 
             if want_careful and session.escalation_bank is not None:
                 kv_bank = session.escalation_bank

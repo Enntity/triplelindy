@@ -37,6 +37,7 @@ public protocol FastHubBackend: GlitterBackend {
     var assignedEscalationBank: Int? { get }
     var activeHubClients: Int { get }
     var maxHubClients: Int { get }
+    func disconnect()
 
     func pushBinaryFrame(
         seq: UInt64,
@@ -71,6 +72,7 @@ public protocol FastHubBackend: GlitterBackend {
 }
 
 public extension FastHubBackend {
+    func disconnect() {}
     func executeCoalescedStep(
         stepNumber: Int,
         speedMode: DiveSpeedMode,

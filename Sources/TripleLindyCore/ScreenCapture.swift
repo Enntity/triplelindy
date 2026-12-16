@@ -390,6 +390,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
             cfg.showsCursor = true
             cfg.capturesAudio = false
             cfg.scalesToFit = true
+            cfg.preservesAspectRatio = false
             // 420f NV12 uses 2.67x less memory bandwidth than 32BGRA, gives direct Y plane for
             // LumaGrid diffing, and matches AppleJPEG's native 4:2:0 YCbCr hardware input!
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -697,6 +698,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
                 cfg.showsCursor = true
                 cfg.capturesAudio = false
                 cfg.scalesToFit = true
+                cfg.preservesAspectRatio = false
                 cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                 if isFoveatedNow {
                     cfg.sourceRect = CGRect(
@@ -910,6 +912,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         cfg.showsCursor = true
         cfg.capturesAudio = false
         cfg.scalesToFit = true
+        cfg.preservesAspectRatio = false
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         if isFoveatedFrame {
             cfg.sourceRect = CGRect(

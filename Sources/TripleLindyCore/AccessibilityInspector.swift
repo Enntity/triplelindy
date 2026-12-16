@@ -91,10 +91,14 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         let elements = collectInteractiveElements(
             root: rootWindow,
             displayBounds: displayBounds,
-            maxDepth: 5,
-            maxVisited: 200,
+            maxDepth: 9,
+            maxVisited: 320,
             maxResults: 28
         )
+        if elements.isEmpty {
+            // Chromium / Electron apps lazily expose their AX tree only after AXEnhancedUserInterface is enabled.
+            AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
 
         return DesktopContext(
             frontmostApp: appName,

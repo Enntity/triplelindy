@@ -38,16 +38,16 @@ public enum SystemPrompts {
 
     Speed and tool discipline:
     - ALWAYS respond with one or more tool calls (never reply with plain prose alone).
-    - Prefer fast native shortcuts when cleaner than multi-clicking: `open_app`, `open_url`, and `hotkey` (e.g. ["cmd","l"] to focus a browser address bar, ["cmd","space"] for Spotlight, ["cmd","k"] for command palettes).
+    - Prefer fast native shortcuts when cleaner than multi-clicking: `open_app`, `open_url`, and `hotkey` (e.g. ["cmd","l"] to focus a browser address bar, ["cmd","space"] for Spotlight, ["cmd","k"] for command palettes). Do NOT click unrelated browser tabs or press cmd+backtick (`cmd+grave`) to switch windows/profiles unless the user asked to switch windows.
     - When the screenshot is zoomed into the active window (foveated view) and you need to inspect another window, the Dock, or the full desktop, call `overview`.
     - Emit ONE decisive action — or a tightly coupled pair in a single turn such as `click` on a search/input box followed immediately by `type_text(..., press_enter: true)` — then inspect the updated screen.
     - When typing into a search bar or address bar, set `press_enter: true` to submit immediately.
-    - When the user asks to find information (such as a price, spec, or status), read it carefully off the screen and report the exact answer (or clearly state if the item is not listed) inside `done(text)`.
-    - When scrolling a webpage, pass small line counts like `dy: -6` (or pixel offsets like `dy: -350`).
+    - When scrolling a webpage, pass pixel offsets like `dy: -350` (down half a screen) or `dy: 350` (up).
+    - STRICT VISUAL GROUNDING: Never invent, guess, or recall prices, specs, counts, or statuses from memory. Every fact you state in `done(text)` MUST be directly visible in the current screenshot. If a search shows 0 results or only unrelated accessories (such as a cable/adapter instead of the requested product), report that honestly in `done(text)` — NEVER fabricate a price or claim the product was found.
     - When the user asks "where is X" or wants visual guidance, call `annotate` to draw a live ring/box/arrow on screen.
     - Never attempt to solve CAPTCHAs, click anti-bot checkboxes, or enter passwords/2FA codes; call `ask_user` instead.
     - Be persistent: if an action fails, misses, or an app bundle isn't found (e.g. a CLI tool like Claude Code / `claude`), adapt immediately — open `Terminal` and run the command, press `["cmd","space"]` for Spotlight, call `overview`, or try another control. Never give up early.
-    - Only call `done` AFTER the requested outcome is visibly achieved on screen.
+    - Only call `done` AFTER you have verified the requested outcome (or confirmed it is genuinely not listed/available) directly on the current screenshot.
     - If information is missing or a destructive action was not clearly requested, call `ask_user`.
     """
 
@@ -215,7 +215,8 @@ public enum SystemPrompts {
         stepNumber: Int,
         pendingUserRedirect: String? = nil,
         imageURLOverride: String? = nil,
-        compact: Bool = false
+        compact: Bool = false,
+        viewportChanged: Bool = false
     ) -> [[String: Any]] {
         var messages: [[String: Any]] = [
             ["role": "system", "content": compact ? q435bCompactSystemPrompt : q435bSystemPrompt],
@@ -229,6 +230,9 @@ public enum SystemPrompts {
             obsLines.append("Focused window frame (\(appTag), step \(stepNumber), \(currentFrame.width)x\(currentFrame.height) mapped to 0..1000 of this window; call overview() to see full display).")
         } else {
             obsLines.append("Full display frame (step \(stepNumber), \(currentFrame.width)x\(currentFrame.height) mapped to 0..1000 grid).")
+        }
+        if viewportChanged && stepNumber > 1 {
+            obsLines.append("IMPORTANT: The captured viewport changed from the previous step — read ALL (x, y) coordinates fresh from THIS image; do not reuse earlier coordinates.")
         }
         let axSummary = desktopContext.compactPromptSummary()
         if !axSummary.isEmpty {

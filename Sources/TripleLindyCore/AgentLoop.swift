@@ -232,9 +232,10 @@ public final class TripleLindyEngine: ObservableObject {
         var consecutiveUnparsed = 0
         var prematureDoneNudges = 0
         var stepsExecuted = 0
-        var consecutiveSameActionCount = 0
-        var lastActionSignature: String = ""
+        var recentActionSignatures: [String] = []
+        var lastCaptureBounds: CGRect? = nil
         var forceOverviewNextStep = false
+        var forceBank1NextStep = false
         // Lock protocol once per run so Bank 0 & Bank 1 share identical tool schemas and KV history!
         let runUsesCompact = config.useCompactReflexProtocol && config.speedMode != .careful
         resetLiveRunLog(goal: trimmed)
@@ -256,13 +257,13 @@ public final class TripleLindyEngine: ObservableObject {
                 && capabilities.scorer
                 && !(config.speedMode == .turbo && step == 1 && lastActionDesc == nil)
 
-            let wantCarefulCapture = config.speedMode == .careful || consecutiveNoEffect >= 2
+            let wantCarefulCapture = config.speedMode == .careful || consecutiveNoEffect >= 1 || forceBank1NextStep
 
-            // Foveated Active-Window Capture: on wide/ultrawide displays, crop ScreenCaptureKit
-            // (`sourceRect`) around the active window so text is 3–4× sharper with fewer ViT tokens,
-            // zooming back out to full display on `overview()`, retries, or app-launch steps.
+            // Foveated Active-Window Capture: stay stably locked onto the active window across steps
+            // (never flip-flop between FOVEA and FULL on minor no-effect ticks, which shifts 0..1000 coordinates!).
+            // Zoom out to full display only when `overview()` was requested, on app-launch Step 1, or when no window exists.
             let foveaRegion: FoveaRegion? = {
-                guard config.enableFoveatedCapture, !forceOverviewNextStep, consecutiveNoEffect == 0 else {
+                guard config.enableFoveatedCapture, !forceOverviewNextStep else {
                     return nil
                 }
                 guard let candidate = capturer.activeWindowFovea(padding: 32) else { return nil }
@@ -277,7 +278,7 @@ public final class TripleLindyEngine: ObservableObject {
             let watchCapWidth: Int
             if foveaRegion != nil {
                 actionCapWidth = wantCarefulCapture ? max(config.foveaCaptureWidth, 1024) : config.foveaCaptureWidth
-                watchCapWidth = shouldRunVisionWatch ? min(config.watchCaptureWidth, 448) : 0
+                watchCapWidth = shouldRunVisionWatch ? min(config.watchCaptureWidth, 512) : 0
             } else {
                 actionCapWidth = wantCarefulCapture ? config.carefulCaptureWidth : config.maxCaptureWidth
                 watchCapWidth = shouldRunVisionWatch ? config.watchCaptureWidth : 0
@@ -319,6 +320,14 @@ public final class TripleLindyEngine: ObservableObject {
                 return makeOutcome(steps: stepsExecuted)
             }
             lastCaptureTiming = capTiming
+            let viewportChanged: Bool = {
+                guard let prev = lastCaptureBounds else { return false }
+                return abs(prev.origin.x - frame.displayBounds.origin.x) > 24
+                    || abs(prev.origin.y - frame.displayBounds.origin.y) > 24
+                    || abs(prev.width - frame.displayBounds.width) > 24
+                    || abs(prev.height - frame.displayBounds.height) > 24
+            }()
+            lastCaptureBounds = frame.displayBounds
 
             if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
 
@@ -357,15 +366,18 @@ public final class TripleLindyEngine: ObservableObject {
                         stepNumber: step,
                         pendingUserRedirect: redirectNote,
                         imageURLOverride: "__FRAME__",
-                        compact: useCompactProtocol
+                        compact: useCompactProtocol,
+                        viewportChanged: viewportChanged
                     )
                     phase = .acting(step: step, description: shouldRunVisionWatch ? "GB10 Hub (watch + Q435B)…" : "GB10 Hub (Q435B B\(hub.assignedPrimaryBank))…")
                     streamingPreview = ""
 
+                    let effectiveNoEffect = forceBank1NextStep ? max(consecutiveNoEffect, 2) : consecutiveNoEffect
+                    forceBank1NextStep = false
                     let stepRes = try await hub.executeCoalescedStep(
                         stepNumber: step,
                         speedMode: config.speedMode,
-                        consecutiveNoEffect: consecutiveNoEffect,
+                        consecutiveNoEffect: effectiveNoEffect,
                         goalDoneThreshold: config.goalDoneThreshold,
                         allowDoneShortCircuit: allowDoneShortCircuit,
                         watchPayload: watchPayload,
@@ -539,9 +551,11 @@ public final class TripleLindyEngine: ObservableObject {
 
                 if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
 
+                let effectiveNoEffect = forceBank1NextStep ? max(consecutiveNoEffect, 2) : consecutiveNoEffect
+                forceBank1NextStep = false
                 let board = selectQ435bBoard(
                     assessment: assessment,
-                    consecutiveNoEffect: consecutiveNoEffect
+                    consecutiveNoEffect: effectiveNoEffect
                 )
                 kvBank = board.kvBank
                 reasoningEffort = board.reasoningEffort
@@ -555,7 +569,8 @@ public final class TripleLindyEngine: ObservableObject {
                     assessment: assessment,
                     stepNumber: step,
                     pendingUserRedirect: redirectNote,
-                    compact: useCompactHere
+                    compact: useCompactHere,
+                    viewportChanged: viewportChanged
                 )
 
                 let bankLabel = kvBank == 0 ? "Bank 0 reflex" : "Bank 1 careful"
@@ -799,15 +814,21 @@ public final class TripleLindyEngine: ObservableObject {
                     }
                 }
 
-                // Loop breaker: never spam identical open_url / open_app calls (or 3x identical clicks)
-                // in a row; instead inform the model and escalate to high-res Bank 1 on the next turn.
+                // Loop breaker: catch BOTH 1-step repeats (`A, A`) AND 2-step ping-pong cycles (`A, B, A, B`).
+                // Escalate cleanly to Bank 1 careful reasoning WITHOUT baiting the model to hallucinate `done()`.
                 let actionSig = action.shortDescription
-                if actionSig == lastActionSignature {
-                    consecutiveSameActionCount += 1
-                } else {
-                    lastActionSignature = actionSig
-                    consecutiveSameActionCount = 1
+                recentActionSignatures.append(actionSig)
+                if recentActionSignatures.count > 10 {
+                    recentActionSignatures.removeFirst(recentActionSignatures.count - 10)
                 }
+                let consecutiveSame = Self.trailingRepeatCount(recentActionSignatures)
+                let isTwoStepCycle: Bool = {
+                    let n = recentActionSignatures.count
+                    guard n >= 4 else { return false }
+                    return recentActionSignatures[n - 1] == recentActionSignatures[n - 3]
+                        && recentActionSignatures[n - 2] == recentActionSignatures[n - 4]
+                        && recentActionSignatures[n - 1] != recentActionSignatures[n - 2]
+                }()
                 let isIdempotentOpen: Bool = {
                     switch action {
                     case .openURL, .openApp: return true
@@ -819,9 +840,12 @@ public final class TripleLindyEngine: ObservableObject {
                     return false
                 }()
                 let repeatLimit = isIdempotentOpen ? 2 : (isScroll ? 5 : 3)
-                if consecutiveSameActionCount >= repeatLimit {
+                if consecutiveSame >= repeatLimit || isTwoStepCycle {
                     consecutiveNoEffect += 2
-                    let loopMsg = "Skipped duplicate action (\(actionSig)) — already executed on the previous step. Inspect the current screen and take a different action or call done."
+                    forceBank1NextStep = true
+                    let loopMsg = isTwoStepCycle
+                        ? "Skipped oscillating loop (\(actionSig)). Read the CURRENT screenshot carefully from top to bottom: if the page already shows 0 matching results or only unrelated accessories, report what is actually visible honestly in done(text); otherwise take a genuinely different action (do NOT repeat earlier clicks or make up facts)."
+                        : "Skipped repeated action (\(actionSig)) — already executed. Read the CURRENT screenshot carefully: take a genuinely different action, or if the requested item is clearly visible (or clearly absent/0 results on screen), report ONLY what is actually shown on screen in done(text)."
                     appendLiveRunLog("step \(step) [\(frame.width)x\(frame.height) B\(kvBank):\(reasoningEffort)] LOOP-GUARD \(loopMsg)")
                     if usedCompactText {
                         textHistory.append(["role": "user", "content": loopMsg])
@@ -1009,6 +1033,14 @@ public final class TripleLindyEngine: ObservableObject {
         }
     }
 
+    public func disconnect() {
+        stopAndReset()
+        if let hub = backend as? any FastHubBackend {
+            hub.disconnect()
+        }
+        isConnected = false
+    }
+
     public func clearAnnotations() {
         activeAnnotations.removeAll()
     }
@@ -1051,7 +1083,7 @@ public final class TripleLindyEngine: ObservableObject {
             return (assignedPrimaryBank, "off")
         case .turbo:
             if (assessment?.route == "act_careful" && (assessment?.routeConfidence ?? 0) >= 0.65)
-                || consecutiveNoEffect >= 2 {
+                || consecutiveNoEffect >= 1 {
                 return (1, "low")
             }
             return (assignedPrimaryBank, "off")
@@ -1200,6 +1232,15 @@ public final class TripleLindyEngine: ObservableObject {
                 return "Error executing \(action.shortDescription): \(error.localizedDescription)"
             }
         }
+    }
+
+    private nonisolated static func trailingRepeatCount(_ items: [String]) -> Int {
+        guard let last = items.last else { return 0 }
+        var count = 0
+        for item in items.reversed() {
+            if item == last { count += 1 } else { break }
+        }
+        return count
     }
 
     public nonisolated static func goalLikelyTargetsDifferentApp(goal: String, frontmostApp: String) -> Bool {
