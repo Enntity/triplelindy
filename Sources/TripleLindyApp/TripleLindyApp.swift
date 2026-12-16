@@ -42,15 +42,34 @@ final class TripleLindyAppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        hotkey.registerControlSpace { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.engine.phase.isRunning {
-                    self.engine.pauseForHumanTakeover(reason: "Control+Space")
-                } else {
-                    self.pillController.toggleVisibilityAndFocus()
+        hotkey.register(
+            onFocus: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.engine.phase.isRunning {
+                        self.engine.pauseForHumanTakeover(reason: "⌘⇧L")
+                    } else {
+                        self.pillController.toggleVisibilityAndFocus()
+                    }
+                }
+            },
+            onToggleVoice: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pillController.show()
+                    self.toggleVoiceFromAnywhere()
                 }
             }
+        )
+
+        // If Screen Recording or Accessibility was removed/unset, trigger macOS's standard prompt
+        // so the signed TripleLindy app row is populated in System Settings ready to toggle ON.
+        let perms = MacPermissions.currentStatus()
+        if !perms.screenRecording {
+            MacPermissions.requestScreenRecording()
+        }
+        if !perms.accessibility {
+            MacPermissions.requestAccessibilityPrompt()
         }
 
         Task { @MainActor in
@@ -75,9 +94,13 @@ final class TripleLindyAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "TripleLindy (Glitter sparkscore + q435b)", action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
 
-        let focusItem = NSMenuItem(title: "Focus Command Pill (⌘⇧L / ⌃⌥Space)", action: #selector(focusPill), keyEquivalent: "")
+        let focusItem = NSMenuItem(title: "Focus Command Pill (⌘⇧L)", action: #selector(focusPill), keyEquivalent: "")
         focusItem.target = self
         menu.addItem(focusItem)
+
+        let voiceItem = NSMenuItem(title: "Toggle Live Voice (⌘⇧M / ⌃⌥Space)", action: #selector(toggleVoiceMenu), keyEquivalent: "")
+        voiceItem.target = self
+        menu.addItem(voiceItem)
 
         let warmItem = NSMenuItem(title: "Reconnect & Warm Q435B Bank 0", action: #selector(reconnectAndWarm), keyEquivalent: "r")
         warmItem.target = self
@@ -102,6 +125,37 @@ final class TripleLindyAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func focusPill() {
         pillController.toggleVisibilityAndFocus()
+    }
+
+    @objc private func toggleVoiceMenu() {
+        pillController.show()
+        toggleVoiceFromAnywhere()
+    }
+
+    private func toggleVoiceFromAnywhere() {
+        if voice.isListening {
+            voice.stopListening(commitPending: true)
+            return
+        }
+        Task { @MainActor in
+            let perms = await MacPermissions.requestVoicePermissions()
+            guard perms.mic && perms.speech else {
+                voice.setError(
+                    !perms.mic
+                        ? "Microphone permission required in System Settings > Privacy & Security > Microphone."
+                        : "Speech Recognition permission required in System Settings > Privacy & Security > Speech Recognition."
+                )
+                return
+            }
+            voice.startListening(
+                onPartial: { [weak self] partial in
+                    self?.engine.handlePartialSpeech(partial)
+                },
+                onFinal: { [weak self] finalText in
+                    self?.engine.startGoal(finalText)
+                }
+            )
+        }
     }
 
     @objc private func reconnectAndWarm() {

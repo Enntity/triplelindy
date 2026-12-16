@@ -126,7 +126,7 @@ struct FloatingPillView: View {
                     }
                 } else {
                     TextField(
-                        "Tell TripleLindy what to do (⌘⇧L)…",
+                        "Type (⌘⇧L) or speak (⌘⇧M)…",
                         text: $commandText
                     )
                     .textFieldStyle(.plain)
