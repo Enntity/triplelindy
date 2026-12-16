@@ -321,15 +321,17 @@ public final class GlitterClient: GlitterBackend, @unchecked Sendable {
     ) async throws -> Q435bTiming {
         let t0 = Date()
         let url = endpoint(config.effectiveQ435bURL, path: "/v1/chat/warm")
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": config.q435bModel,
             "messages": messages,
-            "tools": tools,
             "reasoning_effort": reasoningEffort,
             "skip_thinking": reasoningEffort == "off",
             "kv_bank": kvBank,
             "priority": kvBank == 0 ? "foreground" : "background",
         ]
+        if !tools.isEmpty {
+            body["tools"] = tools
+        }
         var req = try makeJSONRequest(url: url, body: body)
         req.setValue(kvBank == 0 ? "foreground" : "background", forHTTPHeaderField: "x-lloom-request-class")
         req.setValue(String(kvBank), forHTTPHeaderField: "x-sparklive-bank")

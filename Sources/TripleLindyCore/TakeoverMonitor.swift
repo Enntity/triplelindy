@@ -3,23 +3,32 @@ import AppKit
 import Carbon
 import CoreGraphics
 import Foundation
+import os
 
-/// Monitors physical human input (`mouseMoved`, mouse click, or `Escape` key) while ignoring
-/// synthetic events tagged with `TripleLindySyntheticEventTag`, giving instant Skydive-style
-/// human takeover at any millisecond.
+/// Micro-optimized physical human-input monitor (`OSAllocatedUnfairLock` in the `CGEventTap`
+/// hot path) distinguishing real human mouse moves/clicks and `Escape` from TripleLindy's own
+/// `TripleLindySyntheticEventTag` events for instant takeover.
 public final class TakeoverMonitor: @unchecked Sendable {
-    private let thresholdPx: Double
-    private let lock = NSLock()
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var tapThread: Thread?
-    private var tapRunLoop: CFRunLoop?
-    private var anchorPoint: CGPoint?
-    private var onTakeover: (@Sendable (String) -> Void)?
-    private var active = false
+    private struct ThreadBox: @unchecked Sendable {
+        let value: Thread
+    }
+
+    private struct State {
+        var eventTap: CFMachPort?
+        var runLoopSource: CFRunLoopSource?
+        var tapThread: ThreadBox?
+        var tapRunLoop: CFRunLoop?
+        var anchorPoint: CGPoint?
+        var onTakeover: (@Sendable (String) -> Void)?
+        var active = false
+    }
+
+    private let thresholdSq: Double
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     public init(thresholdPx: Double = 42.0) {
-        self.thresholdPx = max(12.0, thresholdPx)
+        let clamped = max(12.0, thresholdPx)
+        self.thresholdSq = clamped * clamped
     }
 
     deinit {
@@ -28,41 +37,40 @@ public final class TakeoverMonitor: @unchecked Sendable {
 
     public func start(onTakeover: @escaping @Sendable (String) -> Void) {
         stop()
-        lock.lock()
-        self.onTakeover = onTakeover
-        self.anchorPoint = CGEvent(source: nil)?.location
-        self.active = true
-        lock.unlock()
+        let curLoc = CGEvent(source: nil)?.location
+        state.withLock { s in
+            s.onTakeover = onTakeover
+            s.anchorPoint = curLoc
+            s.active = true
+        }
 
         let thread = Thread { [weak self] in
             self?.runEventTapLoop()
         }
         thread.name = "triplelindy.takeover"
-        lock.lock()
-        self.tapThread = thread
-        lock.unlock()
+        thread.qualityOfService = .userInteractive
+        let tBox = ThreadBox(value: thread)
+        state.withLock { $0.tapThread = tBox }
         thread.start()
     }
 
     /// Resets the physical mouse anchor after TripleLindy intentionally moves the cursor.
     public func resetMouseAnchor() {
-        lock.lock()
-        anchorPoint = CGEvent(source: nil)?.location
-        lock.unlock()
+        let loc = CGEvent(source: nil)?.location
+        state.withLock { $0.anchorPoint = loc }
     }
 
     public func stop() {
-        lock.lock()
-        active = false
-        onTakeover = nil
-        let rl = tapRunLoop
-        let tap = eventTap
-        let src = runLoopSource
-        tapRunLoop = nil
-        eventTap = nil
-        runLoopSource = nil
-        tapThread = nil
-        lock.unlock()
+        let (rl, tap, src) = state.withLock { s -> (CFRunLoop?, CFMachPort?, CFRunLoopSource?) in
+            s.active = false
+            s.onTakeover = nil
+            let out = (s.tapRunLoop, s.eventTap, s.runLoopSource)
+            s.tapRunLoop = nil
+            s.eventTap = nil
+            s.runLoopSource = nil
+            s.tapThread = nil
+            return out
+        }
 
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -99,15 +107,14 @@ public final class TakeoverMonitor: @unchecked Sendable {
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         let rl = CFRunLoopGetCurrent()
-        lock.lock()
-        guard active else {
-            lock.unlock()
-            return
+        let stillActive = state.withLock { s -> Bool in
+            guard s.active else { return false }
+            s.eventTap = tap
+            s.runLoopSource = source
+            s.tapRunLoop = rl
+            return true
         }
-        eventTap = tap
-        runLoopSource = source
-        tapRunLoop = rl
-        lock.unlock()
+        guard stillActive else { return }
 
         if let source {
             CFRunLoopAddSource(rl, source, .commonModes)
@@ -118,27 +125,22 @@ public final class TakeoverMonitor: @unchecked Sendable {
 
     private func handleEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            lock.lock()
-            let tap = eventTap
-            lock.unlock()
+            let tap = state.withLock { $0.eventTap }
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
 
-        // Ignore TripleLindy's own synthetic mouse/keyboard actions!
-        let tag = event.getIntegerValueField(.eventSourceUserData)
-        if tag == TripleLindySyntheticEventTag {
+        // Ignore TripleLindy's own synthetic mouse/keyboard events in <100 ns!
+        if event.getIntegerValueField(.eventSourceUserData) == TripleLindySyntheticEventTag {
             if type == .mouseMoved || type == .leftMouseDown || type == .rightMouseDown {
-                lock.lock()
-                anchorPoint = event.location
-                lock.unlock()
+                let loc = event.location
+                state.withLock { $0.anchorPoint = loc }
             }
             return
         }
 
         if type == .keyDown {
-            let code = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
-            if code == CGKeyCode(kVK_Escape) {
+            if CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == CGKeyCode(kVK_Escape) {
                 trigger("Escape key pressed")
             }
             return
@@ -151,31 +153,29 @@ public final class TakeoverMonitor: @unchecked Sendable {
 
         if type == .mouseMoved {
             let loc = event.location
-            lock.lock()
-            if anchorPoint == nil {
-                anchorPoint = loc
-                lock.unlock()
-                return
+            let exceeded = state.withLock { s -> Bool in
+                guard let anchor = s.anchorPoint else {
+                    s.anchorPoint = loc
+                    return false
+                }
+                let dx = loc.x - anchor.x
+                let dy = loc.y - anchor.y
+                return (dx * dx + dy * dy) >= thresholdSq
             }
-            let anchor = anchorPoint!
-            lock.unlock()
-            let dist = hypot(loc.x - anchor.x, loc.y - anchor.y)
-            if dist >= thresholdPx {
+            if exceeded {
                 trigger("Mouse moved by user")
             }
         }
     }
 
     private func trigger(_ reason: String) {
-        lock.lock()
-        guard active else {
-            lock.unlock()
-            return
+        let callback = state.withLock { s -> (@Sendable (String) -> Void)? in
+            guard s.active else { return nil }
+            s.active = false
+            let cb = s.onTakeover
+            s.onTakeover = nil
+            return cb
         }
-        active = false
-        let callback = onTakeover
-        onTakeover = nil
-        lock.unlock()
         callback?(reason)
     }
 }

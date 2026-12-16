@@ -48,3 +48,26 @@ services:
       - "${TRIPLELINDY_PORT:-8791}"
       - --headroom-gib
       - "${TRIPLELINDY_HEADROOM_GIB:-4}"
+
+  hub:
+    image: python:3.12-slim
+    container_name: triplelindy-hub
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - glitter
+    volumes:
+      - ../hub:/app/hub:ro
+    command:
+      - python3
+      - /app/hub/triplelindy_hub.py
+      - --host
+      - "${TRIPLELINDY_BIND:-0.0.0.0}"
+      - --port
+      - "${TRIPLELINDY_HUB_PORT:-8792}"
+      - --glitter-host
+      - "127.0.0.1"
+      - --glitter-port
+      - "${TRIPLELINDY_PORT:-8791}"
+      - --max-clients
+      - "${TRIPLELINDY_MAX_CLIENTS:-3}"

@@ -109,6 +109,47 @@ public enum SafetyPolicy {
         }
     }
 
+    /// Returns true if an action should incur a SparkScore Knowledge Pack safety pass (~111 ms).
+    /// Benign, easily reversible navigation actions (`open_app`, `open_url`, `scroll`, non-committing
+    /// typing, and safe navigation hotkeys) skip the extra GPU round-trip while still obeying
+    /// `localHardStopReason`. Commit/state-changing actions and sensitive apps always get gated.
+    public static func needsModelSafetyGate(
+        for action: ComputerAction,
+        context: DesktopContext,
+        speedMode: DiveSpeedMode
+    ) -> Bool {
+        if action.isReadOnlyOrNavigation { return false }
+
+        let appLower = context.frontmostApp.lowercased()
+        let sensitiveApps = ["mail", "messages", "slack", "discord", "terminal", "iterm", "ghostty", "system settings", "finder", "1password"]
+        let inSensitiveApp = sensitiveApps.contains { appLower.contains($0) }
+
+        if speedMode == .careful || inSensitiveApp {
+            return true
+        }
+
+        switch action {
+        case .openApp, .openURL:
+            return false
+        case let .typeText(_, pressEnter):
+            // Typing draft text without pressing Enter is reversible; submitting with Enter gets gated.
+            return pressEnter
+        case let .hotkey(keys):
+            let norm = Set(keys.map { $0.lowercased() })
+            let benignCmdKeys: Set<String> = ["l", "t", "f", "c", "v", "z", "a", "k", "r", "tab", "space", "1", "2", "3", "4", "5", "[", "]"]
+            if norm.contains("cmd") && !norm.contains("shift") && norm.count == 2 {
+                if let other = norm.first(where: { $0 != "cmd" }), benignCmdKeys.contains(other) {
+                    return false
+                }
+            }
+            return true
+        case .click, .drag:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func matchesHighRiskVerb(_ lowerLabel: String) -> Bool {
         let padded = " \(lowerLabel) "
         let exactRiskWords = [

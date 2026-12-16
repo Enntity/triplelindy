@@ -14,6 +14,17 @@ import Foundation
 ///    pins `kv_bank = 0` strictly to `reasoning_effort = "off"` (fast reflex) and `kv_bank = 1`
 ///    strictly to `reasoning_effort = "low"` (careful escalation), eliminating cache thrash.
 public enum SystemPrompts {
+    /// Ultra-compact 1-line reflex action prompt for Bank 0 (`reasoning_effort="off"`).
+    /// Replaces 39–56 token XML `<tool_call>` blocks (~400–573 ms decode) with 5–10 token actions
+    /// (~22–61 ms decode on GB10/N1X) while preserving 1/1000 normalized grounding accuracy.
+    public static let q435bCompactSystemPrompt: String = """
+    You are TripleLindy, a real-time macOS computer-use agent.
+    Coordinates are integers 0..1000 (0,0 top-left; 1000,1000 bottom-right). Cross-check AX element centers when provided.
+    Never solve CAPTCHAs or enter passwords/2FA; use ask("...") instead.
+    Reply with EXACTLY ONE compact action line and nothing else:
+    click(x,y) | rclick(x,y) | dclick(x,y) | move(x,y) | drag(x1,y1,x2,y2) | scroll(x,y,dy) | type("text",enter0or1) | key("cmd+l") | open("App") | url("https://...") | annotate(x,y,"label") | clear() | wait(ms) | speak("text") | ask("question") | done("summary")
+    """
+
     public static let q435bSystemPrompt: String = """
     You are TripleLindy, a real-time macOS computer-use agent running locally on Glitter (Qwen4-35B-A3B + SparkScore).
     You operate the user's Mac swiftly, accurately, and transparently by emitting tool calls.
@@ -169,11 +180,11 @@ public enum SystemPrompts {
         ),
     ]
 
-    /// Messages sent to `POST /v1/chat/warm` so Slot 0 (System + Tools) is pre-cached in Bank 0
+    /// Messages sent to `POST /v1/chat/warm` so Slot 0 (System + optional Tools) is pre-cached in Bank 0
     /// before the user even finishes speaking.
-    public static func warmMessages() -> [[String: Any]] {
+    public static func warmMessages(compact: Bool = false) -> [[String: Any]] {
         [
-            ["role": "system", "content": q435bSystemPrompt],
+            ["role": "system", "content": compact ? q435bCompactSystemPrompt : q435bSystemPrompt],
         ]
     }
 
@@ -188,10 +199,12 @@ public enum SystemPrompts {
         desktopContext: DesktopContext,
         assessment: ScreenAssessment?,
         stepNumber: Int,
-        pendingUserRedirect: String? = nil
+        pendingUserRedirect: String? = nil,
+        imageURLOverride: String? = nil,
+        compact: Bool = false
     ) -> [[String: Any]] {
         var messages: [[String: Any]] = [
-            ["role": "system", "content": q435bSystemPrompt],
+            ["role": "system", "content": compact ? q435bCompactSystemPrompt : q435bSystemPrompt],
             ["role": "user", "content": "Goal: \(goal)"],
         ]
         messages.append(contentsOf: textHistory)
@@ -219,14 +232,14 @@ public enum SystemPrompts {
         if let redirect = pendingUserRedirect, !redirect.isEmpty {
             obsLines.append("Live user redirect while acting: \"\(redirect)\"")
         }
-        obsLines.append("Choose the next tool call now.")
+        obsLines.append(compact ? "Next action:" : "Choose the next tool call now.")
 
         let tailMessage: [String: Any] = [
             "role": "user",
             "content": [
                 [
                     "type": "image_url",
-                    "image_url": ["url": currentFrame.dataURL],
+                    "image_url": ["url": imageURLOverride ?? currentFrame.dataURL],
                 ],
                 [
                     "type": "text",
@@ -394,5 +407,165 @@ public enum SystemPrompts {
                 ],
             ],
         ]
+    }
+
+    // MARK: - Compact Reflex Action Parser
+
+    /// Parses one or more compact reflex lines (`click(919,79)`, `key("cmd+l")`, `type("hi",1)`, etc.)
+    /// into canonical `ParsedToolCall` structs understood by `AgentLoop`, safety gating, and `MacActuator`.
+    public static func parseCompactActions(_ raw: String) -> [ParsedToolCall] {
+        let cleaned = raw
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+
+        var out: [ParsedToolCall] = []
+        let lines = cleaned.split(whereSeparator: \.isNewline)
+        for (idx, rawLine) in lines.enumerated() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty,
+                  let openIdx = line.firstIndex(of: "("),
+                  let closeIdx = line.lastIndex(of: ")"),
+                  openIdx < closeIdx else {
+                continue
+            }
+            let fn = line[..<openIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let argStr = String(line[line.index(after: openIdx)..<closeIdx])
+            let args = splitCompactArgs(argStr)
+            let callId = "compact_\(idx + 1)"
+
+            func json(_ obj: [String: Any]) -> String {
+                guard let d = try? JSONSerialization.data(withJSONObject: obj, options: []),
+                      let s = String(data: d, encoding: .utf8) else { return "{}" }
+                return s
+            }
+            func intArg(_ i: Int, default def: Int = 0) -> Int {
+                guard i < args.count else { return def }
+                let s = args[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                return Int(s) ?? Int(Double(s) ?? Double(def))
+            }
+            func strArg(_ i: Int) -> String {
+                guard i < args.count else { return "" }
+                return unquoteCompactString(args[i])
+            }
+
+            switch fn {
+            case "click":
+                guard args.count >= 2 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "click", argumentsJSON: json(["x": intArg(0), "y": intArg(1), "button": "left", "clicks": 1])))
+            case "rclick", "right_click":
+                guard args.count >= 2 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "click", argumentsJSON: json(["x": intArg(0), "y": intArg(1), "button": "right", "clicks": 1])))
+            case "dclick", "double_click":
+                guard args.count >= 2 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "click", argumentsJSON: json(["x": intArg(0), "y": intArg(1), "button": "left", "clicks": 2])))
+            case "move", "move_mouse":
+                guard args.count >= 2 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "move", argumentsJSON: json(["x": intArg(0), "y": intArg(1)])))
+            case "drag":
+                guard args.count >= 4 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "drag", argumentsJSON: json([
+                    "from_x": intArg(0), "from_y": intArg(1), "to_x": intArg(2), "to_y": intArg(3),
+                ])))
+            case "scroll":
+                guard args.count >= 3 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "scroll", argumentsJSON: json([
+                    "x": intArg(0), "y": intArg(1), "dx": 0, "dy": intArg(2),
+                ])))
+            case "type", "type_text":
+                guard args.count >= 1 else { continue }
+                let enterFlag = args.count >= 2 ? (args[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) : "0"
+                let pressEnter = enterFlag == "1" || enterFlag == "true"
+                out.append(ParsedToolCall(id: callId, name: "type_text", argumentsJSON: json([
+                    "text": strArg(0), "press_enter": pressEnter,
+                ])))
+            case "key", "hotkey":
+                guard args.count >= 1 else { continue }
+                let chord = strArg(0)
+                let keys = chord.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                guard !keys.isEmpty else { continue }
+                out.append(ParsedToolCall(id: callId, name: "hotkey", argumentsJSON: json(["keys": keys])))
+            case "open", "open_app":
+                guard args.count >= 1 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "open_app", argumentsJSON: json(["name": strArg(0)])))
+            case "url", "open_url":
+                guard args.count >= 1 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "open_url", argumentsJSON: json(["url": strArg(0)])))
+            case "annotate":
+                guard args.count >= 3 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "annotate", argumentsJSON: json([
+                    "x": intArg(0), "y": intArg(1), "label": strArg(2),
+                ])))
+            case "clear", "clear_annotations":
+                out.append(ParsedToolCall(id: callId, name: "clear_annotations", argumentsJSON: "{}"))
+            case "wait":
+                out.append(ParsedToolCall(id: callId, name: "wait", argumentsJSON: json(["ms": max(50, intArg(0, default: 250))])))
+            case "speak":
+                guard args.count >= 1 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "speak", argumentsJSON: json(["text": strArg(0)])))
+            case "ask", "ask_user":
+                guard args.count >= 1 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "ask_user", argumentsJSON: json(["text": strArg(0)])))
+            case "done":
+                let summary = args.count >= 1 ? strArg(0) : "Done."
+                out.append(ParsedToolCall(id: callId, name: "done", argumentsJSON: json(["text": summary])))
+            default:
+                continue
+            }
+        }
+        return out
+    }
+
+    private static func splitCompactArgs(_ s: String) -> [String] {
+        var parts: [String] = []
+        var cur = ""
+        var inQuote: Character? = nil
+        var escaped = false
+        for ch in s {
+            if escaped {
+                cur.append(ch)
+                escaped = false
+                continue
+            }
+            if let q = inQuote {
+                if ch == "\\" {
+                    cur.append(ch)
+                    escaped = true
+                } else if ch == q {
+                    cur.append(ch)
+                    inQuote = nil
+                } else {
+                    cur.append(ch)
+                }
+            } else {
+                if ch == "\"" || ch == "'" {
+                    inQuote = ch
+                    cur.append(ch)
+                } else if ch == "," {
+                    parts.append(cur.trimmingCharacters(in: .whitespacesAndNewlines))
+                    cur = ""
+                } else {
+                    cur.append(ch)
+                }
+            }
+        }
+        let tail = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            parts.append(tail)
+        }
+        return parts
+    }
+
+    private static func unquoteCompactString(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 2, (t.first == "\"" && t.last == "\"") || (t.first == "'" && t.last == "'") else {
+            return t
+        }
+        let inner = String(t.dropFirst().dropLast())
+        return inner
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\'", with: "'")
+            .replacingOccurrences(of: "\\n", with: "\n")
+            .replacingOccurrences(of: "\\\\", with: "\\")
     }
 }

@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+import CoreGraphics
 import Foundation
 
-/// Speed / reasoning profile for TripleLindy's dual-Sparkle loop.
+/// High-speed configuration for TripleLindy's dual-Sparkle (`sparkscore` + `q435b`) loop,
+/// Mac capture bridge, and optional persistent binary Hub (`ws://<spark>:8792/ws/dive`).
 public enum DiveSpeedMode: String, Codable, CaseIterable, Sendable {
-    /// Reflex-first: Q435B runs Bank 0 with `reasoning_effort="off"` unless SparkScore escalates
-    /// a tricky frame to Bank 1 (`reasoning_effort="low"`). Fastest Skydive-class response.
+    /// Reflex-first: Step 1 goes straight to Q435B Bank 0 (`reasoning_effort="off"`) at 1024px,
+    /// SparkScore watches 640px frames on subsequent steps and escalates tricky screens to Bank 1
+    /// (`reasoning_effort="low"` at 1280px). Fastest Skydive-class response.
     case turbo
-    /// Balanced: Bank 0 `reasoning_effort="off"` for direct UI steps, lower threshold for
-    /// SparkScore escalation to Bank 1 `reasoning_effort="low"`.
+    /// Balanced: Bank 0 `reasoning_effort="off"` for direct UI steps, SparkScore vision watch on
+    /// every step, lower threshold for Bank 1 `reasoning_effort="low"` escalation.
     case balanced
-    /// Careful: Q435B runs Bank 1 with `reasoning_effort="low"` on every step and SparkScore
-    /// enforces stricter confirmation thresholds.
+    /// Careful: Q435B runs Bank 1 (`reasoning_effort="low"` at 1280px) on every step and SparkScore
+    /// gates actions with a stricter confirmation threshold.
     case careful
 
     public var label: String {
@@ -22,15 +25,14 @@ public enum DiveSpeedMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Configuration for connecting TripleLindy to Glitter (`sparkscore` + `q435b`).
-///
-/// By default both Sparkles live inside ONE unified `glitter serve-presence` process (e.g.
-/// `http://127.0.0.1:8791`). You can optionally override `q435bURL` or `sparkscoreURL` to point
-/// at separate Spark boxes or a standalone `glitter serve-sparkscore` on `:8015`.
 public struct TripleLindyConfig: Codable, Equatable, Sendable {
+    /// Unified Glitter URL (`http://<spark>:8791`) OR TripleLindy binary WebSocket Hub URL
+    /// (`ws://<spark>:8792/ws/dive` or `http://<spark>:8792`).
     public var glitterURL: URL
     public var q435bURLOverride: URL?
     public var sparkscoreURLOverride: URL?
+    /// Optional explicit binary Hub WebSocket URL (`ws://<spark>:8792/ws/dive`).
+    public var hubURLOverride: URL?
     public var apiKey: String?
 
     public var q435bModel: String
@@ -38,20 +40,32 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
 
     public var speedMode: DiveSpeedMode
     public var maxSteps: Int
+    /// Primary Q435B reflex capture width (32-aligned; 1024px = ~640 ViT tokens for fast prefill).
     public var maxCaptureWidth: Int
+    /// Higher-detail capture width used when escalating to Bank 1 careful mode (32-aligned).
+    public var carefulCaptureWidth: Int
+    /// Compact capture width for SparkScore System-1 vision watch (512px = 160 ViT tokens, ~142 ms N1X/GB10).
+    public var watchCaptureWidth: Int
     public var jpegQuality: Double
+    public var watchJpegQuality: Double
+    /// When true, Bank 0 reflex mode emits ultra-compact 1-line actions (`click(x,y)`, `key("cmd+l")`,
+    /// ~5–10 tokens, 22–61 ms decode) instead of verbose 39–56 token XML tool calls (~400–573 ms decode).
+    public var useCompactReflexProtocol: Bool
 
     /// When true, actions are logged and annotated on screen without firing real clicks/keys.
     public var dryRun: Bool
-    /// When true, SparkScore gates potentially destructive actions before execution.
+    /// When true, SparkScore gates commit/state-changing actions before execution.
     public var enableSafetyGate: Bool
     /// When true, SparkScore checks post-action frames for goal completion & blockers.
     public var enableVisionWatch: Bool
     /// When true, live speech partials can trigger an early first step while the user keeps talking.
     public var enableEarlyStart: Bool
-    /// When true, physical mouse movement (> threshold) or Escape immediately cancels the run.
+    /// When true, physical mouse movement (> threshold), click, or Escape immediately cancels the run.
     public var enableHumanTakeover: Bool
-    /// When true, short status phrases are spoken back (via Glitter Drama 3 if present, else AVSpeech).
+    /// When true, keeps a continuous ScreenCaptureKit SCStream hot during sessions for <5 ms capture
+    /// and event-driven UI settle detection instead of fixed post-action sleeps.
+    public var enableContinuousCapture: Bool
+    /// When true, short status phrases are spoken back.
     public var speakFeedback: Bool
     /// Probability threshold for SparkScore `needs_confirm` to pause and prompt the user.
     public var confirmThreshold: Double
@@ -61,49 +75,65 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
     public var customSafetyPolicy: String
     /// Minimum physical mouse travel in points to trigger human takeover.
     public var takeoverMouseThresholdPx: Double
+    /// Stable client identifier sent to `triplelindy-hub` for persistent KV-bank affinity.
+    public var clientId: String
 
     public init(
         glitterURL: URL = URL(string: "http://127.0.0.1:8791")!,
         q435bURLOverride: URL? = nil,
         sparkscoreURLOverride: URL? = nil,
+        hubURLOverride: URL? = nil,
         apiKey: String? = nil,
         q435bModel: String = "qwen4-35b-a3b",
         sparkscoreModel: String = "sparkscore-d3",
         speedMode: DiveSpeedMode = .turbo,
         maxSteps: Int = 24,
-        maxCaptureWidth: Int = 1280,
-        jpegQuality: Double = 0.78,
+        maxCaptureWidth: Int = 1024,
+        carefulCaptureWidth: Int = 1280,
+        watchCaptureWidth: Int = 512,
+        jpegQuality: Double = 0.72,
+        watchJpegQuality: Double = 0.65,
+        useCompactReflexProtocol: Bool = true,
         dryRun: Bool = false,
         enableSafetyGate: Bool = true,
         enableVisionWatch: Bool = true,
         enableEarlyStart: Bool = true,
         enableHumanTakeover: Bool = true,
+        enableContinuousCapture: Bool = true,
         speakFeedback: Bool = false,
         confirmThreshold: Double = 0.55,
         goalDoneThreshold: Double = 0.86,
         customSafetyPolicy: String = "",
-        takeoverMouseThresholdPx: Double = 42.0
+        takeoverMouseThresholdPx: Double = 42.0,
+        clientId: String = Host.current().localizedName ?? "mac-client"
     ) {
         self.glitterURL = glitterURL
         self.q435bURLOverride = q435bURLOverride
         self.sparkscoreURLOverride = sparkscoreURLOverride
+        self.hubURLOverride = hubURLOverride
         self.apiKey = apiKey
         self.q435bModel = q435bModel
         self.sparkscoreModel = sparkscoreModel
         self.speedMode = speedMode
         self.maxSteps = maxSteps
         self.maxCaptureWidth = maxCaptureWidth
+        self.carefulCaptureWidth = carefulCaptureWidth
+        self.watchCaptureWidth = watchCaptureWidth
         self.jpegQuality = jpegQuality
+        self.watchJpegQuality = watchJpegQuality
+        self.useCompactReflexProtocol = useCompactReflexProtocol
         self.dryRun = dryRun
         self.enableSafetyGate = enableSafetyGate
         self.enableVisionWatch = enableVisionWatch
         self.enableEarlyStart = enableEarlyStart
         self.enableHumanTakeover = enableHumanTakeover
+        self.enableContinuousCapture = enableContinuousCapture
         self.speakFeedback = speakFeedback
         self.confirmThreshold = confirmThreshold
         self.goalDoneThreshold = goalDoneThreshold
         self.customSafetyPolicy = customSafetyPolicy
         self.takeoverMouseThresholdPx = takeoverMouseThresholdPx
+        self.clientId = clientId
     }
 
     public var effectiveQ435bURL: URL {
@@ -114,18 +144,30 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         sparkscoreURLOverride ?? glitterURL
     }
 
-    /// True when both Sparkles share one Glitter server (serialized GPU lock).
+    public var effectiveHubURL: URL? {
+        if let hubURLOverride { return hubURLOverride }
+        let scheme = glitterURL.scheme?.lowercased() ?? ""
+        if scheme == "ws" || scheme == "wss" {
+            return glitterURL
+        }
+        return nil
+    }
+
     public var isUnifiedGlitter: Bool {
         effectiveQ435bURL.absoluteString == effectiveSparkscoreURL.absoluteString
     }
 
-    /// Loads config defaults overridden by environment variables.
     public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> TripleLindyConfig {
         var cfg = TripleLindyConfig()
         if let raw = env["TRIPLELINDY_GLITTER_URL"] ?? env["GLITTER_URL"],
            let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
            url.scheme != nil {
             cfg.glitterURL = url
+        }
+        if let raw = env["TRIPLELINDY_HUB_URL"],
+           let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           url.scheme != nil {
+            cfg.hubURLOverride = url
         }
         if let raw = env["TRIPLELINDY_Q435B_URL"],
            let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -155,8 +197,17 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         if let wStr = env["TRIPLELINDY_CAPTURE_WIDTH"], let w = Int(wStr), w >= 640 {
             cfg.maxCaptureWidth = w
         }
+        if let wStr = env["TRIPLELINDY_WATCH_WIDTH"], let w = Int(wStr), w >= 384 {
+            cfg.watchCaptureWidth = w
+        }
         if let dry = env["TRIPLELINDY_DRY_RUN"], ["1", "true", "yes"].contains(dry.lowercased()) {
             cfg.dryRun = true
+        }
+        if let cid = env["TRIPLELINDY_CLIENT_ID"], !cid.isEmpty {
+            cfg.clientId = cid
+        }
+        if let comp = env["TRIPLELINDY_COMPACT_PROTOCOL"], ["0", "false", "no"].contains(comp.lowercased()) {
+            cfg.useCompactReflexProtocol = false
         }
         return cfg
     }

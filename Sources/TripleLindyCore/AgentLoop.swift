@@ -29,12 +29,16 @@ public struct DiveRunOutcome: Equatable, Sendable {
 public typealias ConfirmationHandler = @Sendable (ConfirmationPrompt) async -> Bool
 
 /// The core TripleLindy three-board orchestrator on Glitter:
-/// - Board 1: SparkScore (`d3-ultra` 27B + ViT) — live vision watch, safety Knowledge Pack gate,
-///   early-start readiness, and fast/careful routing (~107–218 ms, zero generated tokens).
+/// - Board 1: SparkScore (`d3-ultra` 27B + ViT) — 640px live vision watch, cached safety Knowledge
+///   Pack gate, early-start readiness, and fast/careful routing (~107–180 ms, zero generated tokens).
 /// - Board 2: Q435B Bank 0 (`Qwen4-35B-A3B` + DFlash2 + ViT, `reasoning_effort="off"`) — hot reflex
-///   KV prefix cache (Slot 0 + Slot 1) at 86–150 tok/s.
+///   KV prefix cache (Slot 0 + Slot 1) at 1024px.
 /// - Board 3: Q435B Bank 1 (`Qwen4-35B-A3B`, `reasoning_effort="low"`) — dedicated careful-reasoning
 ///   bank escalated only when SparkScore flags a complex/recovery screen, never evicting Bank 0.
+///
+/// Supports both direct Glitter HTTP/SSE (`http://<spark>:8791`) and the co-located binary
+/// WebSocket Hub (`ws://<spark>:8792/ws/dive`) for zero-base64 frame uploads, single-RTT coalesced
+/// steps, and multi-client KV-bank pinning on one GB10.
 @MainActor
 public final class TripleLindyEngine: ObservableObject {
     @Published public var config: TripleLindyConfig
@@ -44,6 +48,7 @@ public final class TripleLindyEngine: ObservableObject {
     @Published public private(set) var currentGoal: String = ""
     @Published public private(set) var lastQ435bTiming: Q435bTiming?
     @Published public private(set) var lastSparkScoreTiming: SparkScoreTiming?
+    @Published public private(set) var lastCaptureTiming: CaptureMicroTiming?
     @Published public private(set) var lastAssessment: ScreenAssessment?
     @Published public private(set) var lastSafetyVerdict: SafetyVerdict?
     @Published public private(set) var trace: [StepTraceEntry] = []
@@ -51,6 +56,8 @@ public final class TripleLindyEngine: ObservableObject {
     @Published public private(set) var activeRipples: [ClickRipple] = []
     @Published public private(set) var activeDisplayBounds: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
     @Published public private(set) var streamingPreview: String = ""
+    @Published public private(set) var hubActiveClients: Int = 1
+    @Published public private(set) var assignedPrimaryBank: Int = 0
 
     private var backend: any GlitterBackend
     private let capturer: any ScreenCapturer
@@ -66,6 +73,7 @@ public final class TripleLindyEngine: ObservableObject {
     private var lastEarlyStartProbeText: String = ""
     private var earlyStartInFlight: Bool = false
     private var bank0Warmed: Bool = false
+    private var frameUploadCounter: UInt64 = 0
 
     public init(
         config: TripleLindyConfig = .loadSavedOrEnvironment(),
@@ -78,7 +86,7 @@ public final class TripleLindyEngine: ObservableObject {
         onSpeak: (@MainActor (String) -> Void)? = nil
     ) {
         self.config = config
-        self.backend = backend ?? GlitterClient(config: config)
+        self.backend = backend ?? Self.makeDefaultBackend(config: config)
         self.capturer = capturer ?? MacScreenCapture()
         self.contextProvider = contextProvider ?? MacAccessibilityInspector()
         self.actuator = actuator ?? MacActuator()
@@ -89,14 +97,22 @@ public final class TripleLindyEngine: ObservableObject {
         self.onSpeak = onSpeak
     }
 
-    /// Updates runtime config and rebuilds the default Glitter HTTP client.
-    public func updateConfig(_ newConfig: TripleLindyConfig) {
-        self.config = newConfig
-        self.backend = GlitterClient(config: newConfig)
-        self.bank0Warmed = false
+    public nonisolated static func makeDefaultBackend(config: TripleLindyConfig) -> any GlitterBackend {
+        if let hubURL = config.effectiveHubURL {
+            return HubGlitterClient(config: config, wsURL: hubURL)
+        }
+        return GlitterClient(config: config)
     }
 
-    /// Checks Glitter `/health` for `sparkscore` + `q435b` and pre-warms Q435B Bank 0 (Slot 0).
+    public func updateConfig(_ newConfig: TripleLindyConfig) {
+        self.config = newConfig
+        self.backend = Self.makeDefaultBackend(config: newConfig)
+        self.bank0Warmed = false
+        self.isConnected = false
+    }
+
+    /// Checks Glitter `/health` (or Hub WebSocket `hello`), receives KV bank lease, and pre-warms
+    /// our assigned primary Q435B bank (Slot 0).
     @discardableResult
     public func connectAndWarm() async throws -> GlitterCapabilities {
         phase = .warming
@@ -104,12 +120,21 @@ public final class TripleLindyEngine: ObservableObject {
         capabilities = caps
         isConnected = caps.llm || caps.scorer
 
+        if let hub = backend as? any FastHubBackend {
+            assignedPrimaryBank = hub.assignedPrimaryBank
+            hubActiveClients = hub.activeHubClients
+        } else {
+            assignedPrimaryBank = 0
+            hubActiveClients = 1
+        }
+
         if caps.llm {
+            let warmCompact = config.useCompactReflexProtocol && config.speedMode != .careful
             let warmTiming = try await backend.warmQ435b(
-                messages: SystemPrompts.warmMessages(),
-                tools: SystemPrompts.q435bTools,
+                messages: SystemPrompts.warmMessages(compact: warmCompact),
+                tools: warmCompact ? [] : SystemPrompts.q435bTools,
                 reasoningEffort: "off",
-                kvBank: 0
+                kvBank: assignedPrimaryBank
             )
             lastQ435bTiming = warmTiming
             bank0Warmed = true
@@ -120,12 +145,10 @@ public final class TripleLindyEngine: ObservableObject {
         return caps
     }
 
-    /// Launches a goal asynchronously in the background (GUI entry point).
     public func startGoal(_ goal: String) {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // If already acting, treat the new utterance as a live mid-task redirect!
         if phase.isRunning {
             injectLiveRedirect(trimmed)
             return
@@ -140,7 +163,6 @@ public final class TripleLindyEngine: ObservableObject {
         }
     }
 
-    /// Runs a goal to completion and returns the full `DiveRunOutcome` (CLI & test entry point).
     @discardableResult
     public func runGoalAndWait(_ goal: String) async -> DiveRunOutcome {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,7 +177,6 @@ public final class TripleLindyEngine: ObservableObject {
         lastAssessment = nil
         lastSafetyVerdict = nil
 
-        // Ensure we have capability info and a warm Bank 0 before step 1.
         if !isConnected {
             do {
                 _ = try await connectAndWarm()
@@ -164,11 +185,12 @@ public final class TripleLindyEngine: ObservableObject {
                 return makeOutcome(steps: 0)
             }
         } else if !bank0Warmed && capabilities.llm {
+            let warmCompact = config.useCompactReflexProtocol && config.speedMode != .careful
             if let wt = try? await backend.warmQ435b(
-                messages: SystemPrompts.warmMessages(),
-                tools: SystemPrompts.q435bTools,
+                messages: SystemPrompts.warmMessages(compact: warmCompact),
+                tools: warmCompact ? [] : SystemPrompts.q435bTools,
                 reasoningEffort: "off",
-                kvBank: 0
+                kvBank: assignedPrimaryBank
             ) {
                 lastQ435bTiming = wt
                 bank0Warmed = true
@@ -178,6 +200,12 @@ public final class TripleLindyEngine: ObservableObject {
         guard capabilities.llm else {
             phase = .failed(message: GlitterError.sparkleUnavailable("q435b (sparkqwen)").localizedDescription)
             return makeOutcome(steps: 0)
+        }
+
+        // Bring up continuous ScreenCaptureKit stream so subsequent frames take <5 ms!
+        if config.enableContinuousCapture {
+            let streamMax = max(config.maxCaptureWidth, config.carefulCaptureWidth)
+            await capturer.startStreamIfSupported(maxWidth: streamMax)
         }
 
         if config.enableHumanTakeover && !config.dryRun {
@@ -207,183 +235,326 @@ public final class TripleLindyEngine: ObservableObject {
 
             phase = .acting(step: step, description: "Looking at screen…")
 
-            // 1. Capture display (32-aligned JPEG, excludes TripleLindy HUD) + read AX tree.
+            // Step-1 TTFA Fast Path: in `.turbo` mode, skip redundant pre-action SparkScore watch
+            // on step 1 and jump straight to Q435B Bank 0 (cuts TTFA by ~160 ms!).
+            let shouldRunVisionWatch = config.enableVisionWatch
+                && capabilities.scorer
+                && !(config.speedMode == .turbo && step == 1 && lastActionDesc == nil)
+
+            let wantCarefulCapture = config.speedMode == .careful || consecutiveNoEffect >= 2
+            let actionCapWidth = wantCarefulCapture ? config.carefulCaptureWidth : config.maxCaptureWidth
+            let watchCapWidth = shouldRunVisionWatch ? config.watchCaptureWidth : 0
+
+            // 1. Run GPU dual-scale frame capture AND batched AX inspection CONCURRENTLY!
             let frame: CapturedFrame
+            let watchFrame: CapturedFrame?
+            let capTiming: CaptureMicroTiming
+            let desktopCtx: DesktopContext
             do {
-                frame = try await capturer.captureActiveDisplay(
-                    maxWidth: config.maxCaptureWidth,
-                    jpegQuality: config.jpegQuality
+                let currentBounds = activeDisplayBounds
+                async let capTask = capturer.captureDualScale(
+                    actionMaxWidth: actionCapWidth,
+                    actionQuality: config.jpegQuality,
+                    watchMaxWidth: watchCapWidth,
+                    watchQuality: config.watchJpegQuality
                 )
+                async let axTask = contextProvider.inspect(displayBounds: currentBounds)
+                let capRes = try await capTask
+                frame = capRes.actionFrame
+                watchFrame = capRes.watchFrame
+                capTiming = capRes.timing
+                activeDisplayBounds = frame.displayBounds
+                // If display bounds changed from initial estimate, re-inspect quickly with exact bounds.
+                let initialCtx = await axTask
+                if initialCtx.displayBounds != frame.displayBounds {
+                    desktopCtx = await contextProvider.inspect(displayBounds: frame.displayBounds)
+                } else {
+                    desktopCtx = initialCtx
+                }
             } catch {
                 phase = .failed(message: error.localizedDescription)
                 return makeOutcome(steps: stepsExecuted)
             }
-            activeDisplayBounds = frame.displayBounds
-            let desktopCtx = await contextProvider.inspect(displayBounds: frame.displayBounds)
+            lastCaptureTiming = capTiming
 
             if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
 
-            // 2. Board 1 — SparkScore System-1 Vision Watch (`d3-ultra` + ViT, `remember: false`).
             var assessment: ScreenAssessment? = nil
-            if config.enableVisionWatch && capabilities.scorer {
-                phase = .acting(step: step, description: "SparkScore watching…")
-                let watch = SystemPrompts.screenWatchPayload(
-                    goal: currentGoal,
-                    lastAction: lastActionDesc,
-                    desktopContext: desktopCtx
-                )
-                do {
-                    let s1 = try await backend.scoreSystemOne(
-                        state: watch.state,
-                        knowledge: nil,
-                        images: [frame.dataURL],
-                        remember: false,
-                        priority: nil,
-                        questions: watch.questions
-                    )
-                    let parsed = ScreenAssessment(
-                        goalAchievedProb: s1.noul("goal_achieved"),
-                        actionEffectProb: s1.noul("action_took_effect"),
-                        blocker: s1.choice("screen_blocker").isEmpty ? "none" : s1.choice("screen_blocker"),
-                        blockerConfidence: s1.answers["screen_blocker"]?.confidence ?? 0,
-                        route: s1.choice("next_route").isEmpty ? "act_fast" : s1.choice("next_route"),
-                        routeConfidence: s1.answers["next_route"]?.confidence ?? 0,
-                        timing: s1.timing
-                    )
-                    assessment = parsed
-                    lastAssessment = parsed
-                    lastSparkScoreTiming = s1.timing
-
-                    // Immediate human handoff on auth prompts or CAPTCHA/bot gates!
-                    if (parsed.blocker == "auth_prompt" || parsed.blocker == "captcha_or_bot_check")
-                        && parsed.blockerConfidence >= 0.65 {
-                        let msg = parsed.blocker == "captcha_or_bot_check"
-                            ? "CAPTCHA or human verification detected. Complete it directly, then resume TripleLindy."
-                            : "Authentication or password prompt detected. Sign in directly, then resume TripleLindy."
-                        trace.append(StepTraceEntry(
-                            step: step,
-                            actionDescription: "Paused (\(parsed.blocker))",
-                            sparkScoreTiming: s1.timing,
-                            goalProb: parsed.goalAchievedProb,
-                            note: msg
-                        ))
-                        phase = .needsUserInput(question: msg)
-                        return makeOutcome(steps: stepsExecuted)
-                    }
-
-                    // SparkScore instant completion check after at least one action!
-                    if step > 1 && (parsed.goalAchievedProb >= config.goalDoneThreshold
-                        || (parsed.route == "done" && parsed.goalAchievedProb >= 0.72)) {
-                        let summary = "Goal verified complete on screen (SparkScore \(Int((parsed.goalAchievedProb * 100).rounded()))%)."
-                        trace.append(StepTraceEntry(
-                            step: step,
-                            actionDescription: "Verified complete by SparkScore",
-                            sparkScoreTiming: s1.timing,
-                            goalProb: parsed.goalAchievedProb,
-                            note: summary
-                        ))
-                        phase = .completed(summary: summary)
-                        if config.speakFeedback { onSpeak?(summary) }
-                        return makeOutcome(steps: stepsExecuted)
-                    }
-
-                    // Brief wait when screen is visibly loading instead of clicking prematurely.
-                    if step > 1 && parsed.blocker == "loading" && parsed.blockerConfidence >= 0.70 && consecutiveLoadingWaits < 2 {
-                        consecutiveLoadingWaits += 1
-                        phase = .acting(step: step, description: "Waiting for screen to finish loading…")
-                        try? await Task.sleep(nanoseconds: 500_000_000)
-                        continue
-                    }
-                    consecutiveLoadingWaits = 0
-
-                    if step > 1 && parsed.actionEffectProb < 0.35 {
-                        consecutiveNoEffect += 1
-                    } else {
-                        consecutiveNoEffect = 0
-                    }
-                } catch GlitterError.gpuBusy {
-                    // Non-fatal: proceed straight to Q435B if GPU was temporarily busy.
-                } catch {
-                    // Log SparkScore hiccup in trace, keep going with Q435B so a single pass never blocks the user.
-                    trace.append(StepTraceEntry(
-                        step: step,
-                        actionDescription: "SparkScore watch skipped",
-                        note: error.localizedDescription
-                    ))
-                }
-            }
-
-            if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
-
-            // 3. Board 2 vs Board 3 — choose Q435B KV Bank without thrashing Bank 0's prefix cache!
-            let (kvBank, reasoningEffort) = selectQ435bBoard(
-                assessment: assessment,
-                consecutiveNoEffect: consecutiveNoEffect
-            )
+            var kvBank = assignedPrimaryBank
+            var reasoningEffort = config.speedMode == .careful ? "low" : "off"
+            let chatResp: Q435bChatResponse
 
             let redirectNote = pendingUserRedirect
             pendingUserRedirect = nil
 
-            let messages = SystemPrompts.buildQ435bMessages(
-                goal: currentGoal,
-                textHistory: textHistory,
-                currentFrame: frame,
-                desktopContext: desktopCtx,
-                assessment: assessment,
-                stepNumber: step,
-                pendingUserRedirect: redirectNote
-            )
+            // 2+3. Execute via Coalesced Single-RTT Binary Hub OR Direct Glitter HTTP/SSE!
+            let useCompactProtocol = config.useCompactReflexProtocol && config.speedMode != .careful && !wantCarefulCapture
+            if let hub = backend as? any FastHubBackend {
+                do {
+                    frameUploadCounter &+= 1
+                    try await hub.pushBinaryFrame(
+                        seq: frameUploadCounter,
+                        actionFrame: frame,
+                        watchFrame: watchFrame,
+                        awaitAck: false
+                    )
+                    let watchPayload = shouldRunVisionWatch
+                        ? SystemPrompts.screenWatchPayload(goal: currentGoal, lastAction: lastActionDesc, desktopContext: desktopCtx)
+                        : nil
+                    let messagesWithPlaceholder = SystemPrompts.buildQ435bMessages(
+                        goal: currentGoal,
+                        textHistory: textHistory,
+                        currentFrame: frame,
+                        desktopContext: desktopCtx,
+                        assessment: lastAssessment,
+                        stepNumber: step,
+                        pendingUserRedirect: redirectNote,
+                        imageURLOverride: "__FRAME__",
+                        compact: useCompactProtocol
+                    )
+                    phase = .acting(step: step, description: shouldRunVisionWatch ? "GB10 Hub (watch + Q435B)…" : "GB10 Hub (Q435B B\(hub.assignedPrimaryBank))…")
+                    streamingPreview = ""
 
-            let bankLabel = kvBank == 0 ? "Bank 0 reflex" : "Bank 1 careful"
-            phase = .acting(step: step, description: "Q435B (\(bankLabel))…")
-            streamingPreview = ""
-
-            let chatResp: Q435bChatResponse
-            do {
-                chatResp = try await backend.chatQ435b(
-                    messages: messages,
-                    tools: SystemPrompts.q435bTools,
-                    reasoningEffort: reasoningEffort,
-                    kvBank: kvBank,
-                    maxTokens: kvBank == 0 ? 192 : 512,
-                    toolChoice: "auto",
-                    stream: true,
-                    onEvent: { [weak self] ev in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            switch ev {
-                            case let .toolNameStarted(_, name):
-                                self.phase = .acting(step: step, description: "Q435B -> \(name)…")
-                            case let .contentDelta(frag):
-                                self.streamingPreview += frag
-                            case .reasoningDelta:
-                                break
+                    let stepRes = try await hub.executeCoalescedStep(
+                        stepNumber: step,
+                        speedMode: config.speedMode,
+                        consecutiveNoEffect: consecutiveNoEffect,
+                        goalDoneThreshold: config.goalDoneThreshold,
+                        watchPayload: watchPayload,
+                        chatMessagesWithPlaceholder: messagesWithPlaceholder,
+                        tools: useCompactProtocol ? [] : SystemPrompts.q435bTools,
+                        maxTokens: useCompactProtocol ? 48 : (config.speedMode == .careful ? 512 : 192),
+                        onEvent: { [weak self] ev in
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                switch ev {
+                                case let .toolNameStarted(_, name):
+                                    self.phase = .acting(step: step, description: "Q435B -> \(name)…")
+                                case let .contentDelta(frag):
+                                    self.streamingPreview += frag
+                                case .reasoningDelta:
+                                    break
+                                }
                             }
                         }
+                    )
+
+                    if let wr = stepRes.watchResponse {
+                        let parsed = parseAssessment(from: wr)
+                        assessment = parsed
+                        lastAssessment = parsed
+                        lastSparkScoreTiming = wr.timing
+                        if step > 1 && parsed.actionEffectProb < 0.35 {
+                            consecutiveNoEffect += 1
+                        } else {
+                            consecutiveNoEffect = 0
+                        }
                     }
-                )
-            } catch GlitterError.cancelled {
-                if case .pausedByUser = phase {} else {
-                    phase = .pausedByUser(reason: "Interrupted")
-                }
-                return makeOutcome(steps: stepsExecuted)
-            } catch {
-                if Task.isCancelled {
-                    if case .pausedByUser = phase {} else {
-                        phase = .pausedByUser(reason: "Interrupted")
+
+                    if let scReason = stepRes.shortCircuitReason {
+                        if scReason == "goal_achieved" {
+                            let pct = Int(((assessment?.goalAchievedProb ?? 0.9) * 100).rounded())
+                            let summary = "Goal verified complete on screen (SparkScore \(pct)%)."
+                            trace.append(StepTraceEntry(
+                                step: step,
+                                actionDescription: "Verified complete by SparkScore",
+                                sparkScoreTiming: assessment?.timing,
+                                goalProb: assessment?.goalAchievedProb,
+                                note: summary
+                            ))
+                            phase = .completed(summary: summary)
+                            if config.speakFeedback { onSpeak?(summary) }
+                            return makeOutcome(steps: stepsExecuted)
+                        } else {
+                            let msg = scReason == "captcha_or_bot_check"
+                                ? "CAPTCHA or human verification detected. Complete it directly, then resume TripleLindy."
+                                : "Authentication or password prompt detected. Sign in directly, then resume TripleLindy."
+                            trace.append(StepTraceEntry(
+                                step: step,
+                                actionDescription: "Paused (\(scReason))",
+                                sparkScoreTiming: assessment?.timing,
+                                goalProb: assessment?.goalAchievedProb,
+                                note: msg
+                            ))
+                            phase = .needsUserInput(question: msg)
+                            return makeOutcome(steps: stepsExecuted)
+                        }
                     }
+
+                    kvBank = stepRes.assignedKvBank
+                    reasoningEffort = stepRes.assignedEffort
+                    guard let resp = stepRes.chatResponse else {
+                        phase = .failed(message: "Hub returned empty chat response")
+                        return makeOutcome(steps: stepsExecuted)
+                    }
+                    chatResp = resp
+                } catch GlitterError.cancelled {
+                    if case .pausedByUser = phase {} else { phase = .pausedByUser(reason: "Interrupted") }
+                    return makeOutcome(steps: stepsExecuted)
+                } catch {
+                    if Task.isCancelled {
+                        if case .pausedByUser = phase {} else { phase = .pausedByUser(reason: "Interrupted") }
+                        return makeOutcome(steps: stepsExecuted)
+                    }
+                    phase = .failed(message: error.localizedDescription)
                     return makeOutcome(steps: stepsExecuted)
                 }
-                phase = .failed(message: error.localizedDescription)
-                return makeOutcome(steps: stepsExecuted)
+            } else {
+                // Direct Glitter HTTP/SSE path (2-step sequential on unified Glitter or split Sparks).
+                if shouldRunVisionWatch {
+                    phase = .acting(step: step, description: "SparkScore watching…")
+                    let watch = SystemPrompts.screenWatchPayload(
+                        goal: currentGoal,
+                        lastAction: lastActionDesc,
+                        desktopContext: desktopCtx
+                    )
+                    let imgForWatch = (watchFrame ?? frame).dataURL
+                    do {
+                        let s1 = try await backend.scoreSystemOne(
+                            state: watch.state,
+                            knowledge: nil,
+                            images: [imgForWatch],
+                            remember: false,
+                            priority: nil,
+                            questions: watch.questions
+                        )
+                        let parsed = parseAssessment(from: s1)
+                        assessment = parsed
+                        lastAssessment = parsed
+                        lastSparkScoreTiming = s1.timing
+
+                        if (parsed.blocker == "auth_prompt" || parsed.blocker == "captcha_or_bot_check")
+                            && parsed.blockerConfidence >= 0.65 {
+                            let msg = parsed.blocker == "captcha_or_bot_check"
+                                ? "CAPTCHA or human verification detected. Complete it directly, then resume TripleLindy."
+                                : "Authentication or password prompt detected. Sign in directly, then resume TripleLindy."
+                            trace.append(StepTraceEntry(
+                                step: step,
+                                actionDescription: "Paused (\(parsed.blocker))",
+                                sparkScoreTiming: s1.timing,
+                                goalProb: parsed.goalAchievedProb,
+                                note: msg
+                            ))
+                            phase = .needsUserInput(question: msg)
+                            return makeOutcome(steps: stepsExecuted)
+                        }
+
+                        if step > 1 && (parsed.goalAchievedProb >= config.goalDoneThreshold
+                            || (parsed.route == "done" && parsed.goalAchievedProb >= 0.72)) {
+                            let summary = "Goal verified complete on screen (SparkScore \(Int((parsed.goalAchievedProb * 100).rounded()))%)."
+                            trace.append(StepTraceEntry(
+                                step: step,
+                                actionDescription: "Verified complete by SparkScore",
+                                sparkScoreTiming: s1.timing,
+                                goalProb: parsed.goalAchievedProb,
+                                note: summary
+                            ))
+                            phase = .completed(summary: summary)
+                            if config.speakFeedback { onSpeak?(summary) }
+                            return makeOutcome(steps: stepsExecuted)
+                        }
+
+                        if step > 1 && parsed.blocker == "loading" && parsed.blockerConfidence >= 0.70 && consecutiveLoadingWaits < 2 {
+                            consecutiveLoadingWaits += 1
+                            phase = .acting(step: step, description: "Waiting for screen to finish loading…")
+                            _ = await capturer.waitForVisualChange(
+                                afterSequence: capturer.currentFrameSequence(),
+                                minDelta: 0.004,
+                                settleMs: 40,
+                                timeoutMs: 450
+                            )
+                            continue
+                        }
+                        consecutiveLoadingWaits = 0
+
+                        if step > 1 && parsed.actionEffectProb < 0.35 {
+                            consecutiveNoEffect += 1
+                        } else {
+                            consecutiveNoEffect = 0
+                        }
+                    } catch GlitterError.gpuBusy {
+                        // Non-fatal: proceed straight to Q435B.
+                    } catch {
+                        trace.append(StepTraceEntry(
+                            step: step,
+                            actionDescription: "SparkScore watch skipped",
+                            note: error.localizedDescription
+                        ))
+                    }
+                }
+
+                if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
+
+                let board = selectQ435bBoard(
+                    assessment: assessment,
+                    consecutiveNoEffect: consecutiveNoEffect
+                )
+                kvBank = board.kvBank
+                reasoningEffort = board.reasoningEffort
+
+                let useCompactHere = config.useCompactReflexProtocol && reasoningEffort == "off"
+                let messages = SystemPrompts.buildQ435bMessages(
+                    goal: currentGoal,
+                    textHistory: textHistory,
+                    currentFrame: frame,
+                    desktopContext: desktopCtx,
+                    assessment: assessment,
+                    stepNumber: step,
+                    pendingUserRedirect: redirectNote,
+                    compact: useCompactHere
+                )
+
+                let bankLabel = kvBank == 0 ? "Bank 0 reflex" : "Bank 1 careful"
+                phase = .acting(step: step, description: "Q435B (\(bankLabel))…")
+                streamingPreview = ""
+
+                do {
+                    chatResp = try await backend.chatQ435b(
+                        messages: messages,
+                        tools: useCompactHere ? [] : SystemPrompts.q435bTools,
+                        reasoningEffort: reasoningEffort,
+                        kvBank: kvBank,
+                        maxTokens: useCompactHere ? 48 : (kvBank == 0 ? 192 : 512),
+                        toolChoice: "auto",
+                        stream: true,
+                        onEvent: { [weak self] ev in
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                switch ev {
+                                case let .toolNameStarted(_, name):
+                                    self.phase = .acting(step: step, description: "Q435B -> \(name)…")
+                                case let .contentDelta(frag):
+                                    self.streamingPreview += frag
+                                case .reasoningDelta:
+                                    break
+                                }
+                            }
+                        }
+                    )
+                } catch GlitterError.cancelled {
+                    if case .pausedByUser = phase {} else { phase = .pausedByUser(reason: "Interrupted") }
+                    return makeOutcome(steps: stepsExecuted)
+                } catch {
+                    if Task.isCancelled {
+                        if case .pausedByUser = phase {} else { phase = .pausedByUser(reason: "Interrupted") }
+                        return makeOutcome(steps: stepsExecuted)
+                    }
+                    phase = .failed(message: error.localizedDescription)
+                    return makeOutcome(steps: stepsExecuted)
+                }
             }
 
             lastQ435bTiming = chatResp.timing
-
             if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
 
-            // If Q435B returned plain text and no tool calls, treat it as completion/response.
-            if chatResp.toolCalls.isEmpty {
+            // Support BOTH native OpenAI tool_calls AND ultra-compact 1-line reflex actions (`click(x,y)`).
+            let parsedCompactCalls = chatResp.toolCalls.isEmpty
+                ? SystemPrompts.parseCompactActions(chatResp.content)
+                : []
+            let effectiveToolCalls = chatResp.toolCalls.isEmpty ? parsedCompactCalls : chatResp.toolCalls
+            let usedCompactText = chatResp.toolCalls.isEmpty && !parsedCompactCalls.isEmpty
+
+            if effectiveToolCalls.isEmpty {
                 let text = chatResp.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 let summary = text.isEmpty ? "Completed." : text
                 trace.append(StepTraceEntry(
@@ -401,37 +572,49 @@ public final class TripleLindyEngine: ObservableObject {
                 return makeOutcome(steps: stepsExecuted)
             }
 
-            // Record compact text-only assistant tool-call turn in history (keeps Slot 1 cache intact!).
-            let assistantToolCallsPayload: [[String: Any]] = chatResp.toolCalls.map { tc in
-                [
-                    "id": tc.id,
-                    "type": "function",
-                    "function": [
-                        "name": tc.name,
-                        "arguments": tc.argumentsJSON,
-                    ],
-                ]
+            if usedCompactText {
+                textHistory.append([
+                    "role": "assistant",
+                    "content": chatResp.content.trimmingCharacters(in: .whitespacesAndNewlines),
+                ])
+            } else {
+                let assistantToolCallsPayload: [[String: Any]] = effectiveToolCalls.map { tc in
+                    [
+                        "id": tc.id,
+                        "type": "function",
+                        "function": [
+                            "name": tc.name,
+                            "arguments": tc.argumentsJSON,
+                        ],
+                    ]
+                }
+                textHistory.append([
+                    "role": "assistant",
+                    "content": chatResp.content,
+                    "tool_calls": assistantToolCallsPayload,
+                ])
             }
-            textHistory.append([
-                "role": "assistant",
-                "content": chatResp.content,
-                "tool_calls": assistantToolCallsPayload,
-            ])
 
-            // 4. Gate & execute each tool call emitted this turn.
-            for tc in chatResp.toolCalls {
+            // 4. Gate & execute tool calls, then event-driven settle on live SCStream!
+            var preActionSeq = capturer.currentFrameSequence()
+            var performedDesktopMutation = false
+
+            for tc in effectiveToolCalls {
                 if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
 
                 guard let action = tc.toComputerAction() else {
-                    textHistory.append([
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": "Error: invalid arguments for tool \(tc.name)",
-                    ])
+                    if usedCompactText {
+                        textHistory.append(["role": "user", "content": "Error: invalid arguments for \(tc.name)"])
+                    } else {
+                        textHistory.append([
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": "Error: invalid arguments for tool \(tc.name)",
+                        ])
+                    }
                     continue
                 }
 
-                // Terminal control actions
                 if case let .done(summary) = action {
                     trace.append(StepTraceEntry(
                         step: step,
@@ -464,7 +647,6 @@ public final class TripleLindyEngine: ObservableObject {
                     return makeOutcome(steps: stepsExecuted)
                 }
 
-                // Board 1 Safety Gate (Local hard-stop + SparkScore cached Knowledge Pack).
                 let verdict = await evaluateSafetyGate(
                     goal: currentGoal,
                     action: action,
@@ -501,18 +683,28 @@ public final class TripleLindyEngine: ObservableObject {
                     }
                 }
 
-                // Execute action + update on-screen overlays / ripples.
+                preActionSeq = capturer.currentFrameSequence()
                 phase = .acting(step: step, description: action.shortDescription)
                 let resultText = await performActionWithOverlay(action, displayBounds: frame.displayBounds)
                 stepsExecuted += 1
                 lastActionDesc = action.shortDescription
+                if !action.isPurelyObservationalOrControl {
+                    performedDesktopMutation = true
+                }
                 takeoverMonitor?.resetMouseAnchor()
 
-                textHistory.append([
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": resultText,
-                ])
+                if usedCompactText {
+                    textHistory.append([
+                        "role": "user",
+                        "content": "Result: \(resultText)",
+                    ])
+                } else {
+                    textHistory.append([
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": resultText,
+                    ])
+                }
 
                 trace.append(StepTraceEntry(
                     step: step,
@@ -525,26 +717,27 @@ public final class TripleLindyEngine: ObservableObject {
                     goalProb: assessment?.goalAchievedProb,
                     note: resultText
                 ))
-
-                // If the user asked only to highlight/annotate something and SparkScore said `annotate_only`,
-                // let Q435B finish cleanly on the next check (or if `annotate` was the sole goal).
             }
 
-            // Keep rolling text history compact so Slot 1 stays fast and bounded.
             if textHistory.count > 32 {
                 textHistory = Array(textHistory.suffix(24))
             }
 
-            // Short settle pause so macOS apps finish painting before next ScreenCaptureKit frame.
-            try? await Task.sleep(nanoseconds: 140_000_000)
+            // Event-driven UI settle: returns in ~16-50 ms when UI visibly paints instead of blind 140 ms sleep!
+            if performedDesktopMutation && !config.dryRun {
+                _ = await capturer.waitForVisualChange(
+                    afterSequence: preActionSeq,
+                    minDelta: 0.003,
+                    settleMs: 30,
+                    timeoutMs: 150
+                )
+            }
         }
 
         phase = .completed(summary: "Reached step limit (\(config.maxSteps) steps).")
         return makeOutcome(steps: stepsExecuted)
     }
 
-    /// Evaluates live partial voice speech via SparkScore (`priority: "pause"`) so TripleLindy can
-    /// start navigating while the user is still speaking (Skydive-style early start!).
     public func handlePartialSpeech(_ partial: String) {
         let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         guard config.enableEarlyStart,
@@ -581,12 +774,11 @@ public final class TripleLindyEngine: ObservableObject {
                     self.startGoal(trimmed)
                 }
             } catch {
-                // Opportunistic early-start failure is completely silent.
+                // Opportunistic early-start failure is silent.
             }
         }
     }
 
-    /// Injects a mid-task spoken or typed redirect into the running loop without losing history.
     public func injectLiveRedirect(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -598,7 +790,6 @@ public final class TripleLindyEngine: ObservableObject {
         }
     }
 
-    /// Immediately pauses execution and cancels any in-flight Q435B SSE stream on Glitter.
     public func pauseForHumanTakeover(reason: String = "Stopped by user") {
         resolvePendingConfirmation(approved: false)
         activeTask?.cancel()
@@ -611,7 +802,6 @@ public final class TripleLindyEngine: ObservableObject {
         }
     }
 
-    /// Stops execution cleanly and resets back to idle.
     public func stopAndReset() {
         resolvePendingConfirmation(approved: false)
         activeTask?.cancel()
@@ -630,7 +820,6 @@ public final class TripleLindyEngine: ObservableObject {
         activeAnnotations.removeAll()
     }
 
-    /// Resolves a pending SparkScore confirmation prompt from the floating pill UI.
     public func resolvePendingConfirmation(approved: Bool) {
         if let cont = pendingConfirmation {
             pendingConfirmation = nil
@@ -640,8 +829,18 @@ public final class TripleLindyEngine: ObservableObject {
 
     // MARK: - Internal Helpers
 
-    /// Selects Board 2 (`kv_bank = 0`, `reasoning_effort = "off"`) vs Board 3
-    /// (`kv_bank = 1`, `reasoning_effort = "low"`) while keeping each bank's KV prefix immutable.
+    private func parseAssessment(from s1: SystemOneResponse) -> ScreenAssessment {
+        ScreenAssessment(
+            goalAchievedProb: s1.noul("goal_achieved"),
+            actionEffectProb: s1.noul("action_took_effect"),
+            blocker: s1.choice("screen_blocker").isEmpty ? "none" : s1.choice("screen_blocker"),
+            blockerConfidence: s1.answers["screen_blocker"]?.confidence ?? 0,
+            route: s1.choice("next_route").isEmpty ? "act_fast" : s1.choice("next_route"),
+            routeConfidence: s1.answers["next_route"]?.confidence ?? 0,
+            timing: s1.timing
+        )
+    }
+
     public func selectQ435bBoard(
         assessment: ScreenAssessment?,
         consecutiveNoEffect: Int
@@ -656,13 +855,13 @@ public final class TripleLindyEngine: ObservableObject {
                 || consecutiveNoEffect >= 1 {
                 return (1, "low")
             }
-            return (0, "off")
+            return (assignedPrimaryBank, "off")
         case .turbo:
             if (assessment?.route == "act_careful" && (assessment?.routeConfidence ?? 0) >= 0.65)
                 || consecutiveNoEffect >= 2 {
                 return (1, "low")
             }
-            return (0, "off")
+            return (assignedPrimaryBank, "off")
         }
     }
 
@@ -683,7 +882,7 @@ public final class TripleLindyEngine: ObservableObject {
 
         guard config.enableSafetyGate,
               capabilities.scorer,
-              !action.isReadOnlyOrNavigation else {
+              SafetyPolicy.needsModelSafetyGate(for: action, context: desktopContext, speedMode: config.speedMode) else {
             return nil
         }
 

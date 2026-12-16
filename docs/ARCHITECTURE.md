@@ -66,6 +66,23 @@ Every step reuses Slot 0 and Slot 1 KV state and only encodes/prefills the singl
 
 `MacActuator` stamps every synthetic mouse and keyboard `CGEvent` with `eventSourceUserData = 0x544C494E44590001`. `TakeoverMonitor` listens via a read-only `CGEventTap`, ignores events carrying that tag, and triggers immediate cancellation if a physical mouse move exceeds `takeoverMouseThresholdPx` (default `42 px`), a physical mouse click occurs, or `Escape` is pressed. Cancelling the Swift `Task` closes the SSE HTTP socket immediately, tripping Glitter's `is_client_disconnected(fd)` check within one decode step, and sends `POST /v1/chat/interrupt` for any background bank.
 
-### 5. Coordinate Precision
+### 5. Coordinate Precision & Dual-Scale Capture
 
-Both Qwen4-VL and `d3-ultra` ViT use `patch_size = 16` and `spatial_merge_size = 2` (effective 32-pixel tiles). `CoordinateMapper.alignedCaptureSize` resizes the captured display to exact multiples of 32 (default max width `1280`, e.g. `1280×800` = `1000` merged vision tokens) and maps Qwen4's normalized `0..1000` grid directly onto macOS logical display coordinates alongside `AXUIElement` centers.
+Both Qwen4-VL and `d3-ultra` ViT use `patch_size = 16` and `spatial_merge_size = 2` (effective 32-pixel tiles). `MacScreenCapture` maintains a persistent 20 fps `420f` NV12 `SCStream` zero-copy IOSurface ring slot (`4.4 µs` Plane-0 `LumaGrid` visual-change detection for event-driven post-action settle) and runs two parallel Metal `CIContext` encoders (`1.96 ms` p50 combined on M2 Max) to emit dual-scale frames simultaneously:
+- **Action frame (`1024×640` = `640` ViT tokens, default; `1280×800` on Bank 1 careful turns):** hits `1/1000` normalized accuracy on 24-pixel targets while saving `~97 ms` per step vs `1280×800`.
+- **Watch frame (`512×320` = `160` ViT tokens, default):** cuts SparkScore Vision Watch from `463–497 ms` (`1280×800`) to `140–146 ms` (`3.3×` faster) with identical state/blocker classification.
+
+### 6. Compact 1-Line Reflex Protocol (`useCompactReflexProtocol`)
+
+Qwen4's XML `<tool_call><function=...><parameter=...>` wrapper consumes `39–56` completion tokens (`380–573 ms` decode) even for a two-integer click. On Bank 0 (`reasoning_effort: "off"`), TripleLindy switches to a 1-line reflex grammar (`click(919,79)`, `open("Safari")`, `key("cmd+l")`, `scroll(x,y,dy)`, `type("...",1)`, `done("...")`) parsed by `SystemPrompts.parseCompactActions`, shrinking output to `5–10` tokens (`21.5–84.6 ms` decode, `7×–20×` faster) and Bank 0 cold Slot-0 warm from `762 ms` to `148 ms`. Bank 1 escalation retains full structured tool calling.
+
+### 7. Co-Located Binary WebSocket Hub & Multi-Client KV-Bank Pinning (`hub/triplelindy_hub.py`)
+
+Because Glitter's HTTP server uses `Connection: close` and expects Base64 data URLs inside JSON bodies, direct remote Mac-to-Spark calls incur 2 TCP handshakes + 2 RTTs + 33% Base64 expansion per step. Running `triplelindy-hub` (`:8792`, `/ws/dive`) on the Spark alongside Glitter (`127.0.0.1:8791`) provides:
+- **Pipelined zero-Base64 binary frame ingest (`0x01`, `flags = 0x01` `NO_ACK`):** Mac streams raw dual-scale JPEG bytes immediately followed by the JSON `step` command over one persistent `TCP_NODELAY` WebSocket (`-25.1%` wire bytes, `-56 ms` p50 / `-162 ms` p95 over `14.5 ms` RTT).
+- **Single-RTT coalesced step execution:** Hub runs SparkScore Watch (`remember: false`) + Q435B SSE over `<0.2 ms` localhost loopback, short-circuiting immediately on goal completion or auth/CAPTCHA blockers before touching Q435B, and pre-building payloads outside the GPU lock.
+- **Zero-eviction 1–3 client KV-bank pinning (`BankLeasePool` + `FairGpuArbiter`):**
+  - 1 client: Bank 0 reflex (`off`) + Bank 1 escalation (`low`).
+  - 2 clients: Client A -> Bank 0, Client B -> Bank 1, shared Bank 2 escalation.
+  - 3 clients: Clients A/B/C -> Banks `0, 1, 2` (reflex only, zero cross-client prefix thrash).
+  - 4+ clients: rejected at smooth-UX cap (`AT_UX_CAPACITY`) unless `--allow-overflow` is explicitly enabled, with GPU-owner-scoped cancellation so one client's takeover never interrupts another client's active generation.

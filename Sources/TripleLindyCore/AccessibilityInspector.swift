@@ -9,8 +9,11 @@ public protocol DesktopContextProvider: Sendable {
     func inspect(displayBounds: CGRect) async -> DesktopContext
 }
 
-/// Native macOS Accessibility (`AXUIElement`) inspector that fuses structured UI element centers
-/// (mapped onto Qwen4's 0–1000 coordinate grid) with screenshots for pinpoint click accuracy.
+/// Micro-optimized macOS Accessibility inspector:
+/// - Batches 8 AX attributes per node via `AXUIElementCopyMultipleAttributeValues` (1 Mach IPC vs 8)
+/// - Enforces a strict 50 ms Mach IPC timeout (`AXUIElementSetMessagingTimeout`) so hung apps never stall
+/// - Caps total BFS traversal to a hard 20 ms wall-clock budget so heavy Electron/Chrome DOMs stay snappy
+/// - Masks `AXSecureTextField` values so passwords never leave the Mac.
 public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked Sendable {
     private static let interactiveRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXSearchField",
@@ -19,7 +22,42 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         "AXSwitch", "AXToolbarButton", "AXIncrementor",
     ]
 
-    public init() {}
+    private static let valueRoles: Set<String> = [
+        "AXTextField", "AXSearchField", "AXCheckBox", "AXSwitch",
+    ]
+
+    /// Roles that never contain useful interactive children or can be skipped without extra IPCs.
+    private static let leafSkipRoles: Set<String> = [
+        "AXStaticText", "AXImage", "AXSplitter", "AXScrollBar", "AXValueIndicator",
+    ]
+
+    private static let batchAttributes: CFArray = [
+        kAXRoleAttribute as CFString,
+        kAXSubroleAttribute as CFString,
+        kAXTitleAttribute as CFString,
+        kAXDescriptionAttribute as CFString,
+        kAXPlaceholderValueAttribute as CFString,
+        kAXPositionAttribute as CFString,
+        kAXSizeAttribute as CFString,
+        kAXChildrenAttribute as CFString,
+    ] as CFArray
+
+    /// At `depth == maxDepth` omit `kAXChildrenAttribute` so target apps skip serializing child arrays.
+    private static let leafBatchAttributes: CFArray = [
+        kAXRoleAttribute as CFString,
+        kAXSubroleAttribute as CFString,
+        kAXTitleAttribute as CFString,
+        kAXDescriptionAttribute as CFString,
+        kAXPlaceholderValueAttribute as CFString,
+        kAXPositionAttribute as CFString,
+        kAXSizeAttribute as CFString,
+    ] as CFArray
+
+    private let wallBudgetMs: Double
+
+    public init(wallBudgetMs: Double = 20.0) {
+        self.wallBudgetMs = max(5.0, wallBudgetMs)
+    }
 
     public func inspect(displayBounds: CGRect) async -> DesktopContext {
         let front = NSWorkspace.shared.frontmostApplication
@@ -32,6 +70,8 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         }
 
         let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.05) // 50 ms hard IPC cap
+
         var focusedWinObj: CFTypeRef?
         let winErr = AXUIElementCopyAttributeValue(
             appElem,
@@ -42,6 +82,7 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         var windowTitle = ""
         if winErr == .success, let focusedWinObj, CFGetTypeID(focusedWinObj) == AXUIElementGetTypeID() {
             rootWindow = (focusedWinObj as! AXUIElement)
+            AXUIElementSetMessagingTimeout(rootWindow, 0.05)
             windowTitle = axString(rootWindow, kAXTitleAttribute as CFString) ?? ""
         } else {
             rootWindow = appElem
@@ -51,8 +92,8 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
             root: rootWindow,
             displayBounds: displayBounds,
             maxDepth: 5,
-            maxVisited: 220,
-            maxResults: 30
+            maxVisited: 200,
+            maxResults: 28
         )
 
         return DesktopContext(
@@ -70,36 +111,60 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         maxVisited: Int,
         maxResults: Int
     ) -> [UIElementHint] {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(wallBudgetMs)))
         var results: [UIElementHint] = []
+        results.reserveCapacity(maxResults)
         var queue: [(AXUIElement, Int)] = [(root, 0)]
+        queue.reserveCapacity(128)
         var head = 0
         var visited = 0
         var seenKeys: Set<String> = []
 
         while head < queue.count && visited < maxVisited && results.count < maxResults {
+            if visited & 7 == 0 && ContinuousClock.now >= deadline {
+                break
+            }
             let (elem, depth) = queue[head]
             head += 1
             visited += 1
 
-            let role = axString(elem, kAXRoleAttribute as CFString) ?? ""
-            if Self.interactiveRoles.contains(role), let frame = axFrame(elem) {
+            let wantChildren = depth < maxDepth
+            var valuesRef: CFArray?
+            let err = AXUIElementCopyMultipleAttributeValues(
+                elem,
+                wantChildren ? Self.batchAttributes : Self.leafBatchAttributes,
+                [],
+                &valuesRef
+            )
+            let minExpected = wantChildren ? 8 : 7
+            guard err == .success, let values = valuesRef as? [AnyObject], values.count >= minExpected else {
+                continue
+            }
+
+            let role = (values[0] as? String) ?? ""
+            if Self.leafSkipRoles.contains(role) {
+                continue
+            }
+
+            if Self.interactiveRoles.contains(role),
+               let frame = decodeAXRect(posObj: values[5], sizeObj: values[6]) {
                 let center = CGPoint(x: frame.midX, y: frame.midY)
                 if frame.width >= 4, frame.height >= 4, displayBounds.contains(center) {
-                    let title = bestLabel(for: elem)
+                    let title = firstNonEmpty(values[2], values[3], values[4])
                     if !title.isEmpty {
                         let norm = CoordinateMapper.displayPointToNormalized(
                             point: center,
                             displayBounds: displayBounds
                         )
                         let dedupKey = "\(role)|\(title)|\(norm.x / 10)|\(norm.y / 10)"
-                        if !seenKeys.contains(dedupKey) {
-                            seenKeys.insert(dedupKey)
-                            let val = axSafeValuePreview(elem, role: role)
+                        if seenKeys.insert(dedupKey).inserted {
+                            let subrole = (values[1] as? String) ?? ""
+                            let val = axSafeValuePreview(elem, role: role, subrole: subrole)
                             let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
                             results.append(
                                 UIElementHint(
                                     role: shortRole,
-                                    title: String(title.prefix(64)),
+                                    title: String(title.prefix(60)),
                                     valuePreview: val,
                                     normX: norm.x,
                                     normY: norm.y
@@ -111,40 +176,48 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
             }
 
             guard depth < maxDepth else { continue }
-            for child in axChildren(elem).prefix(40) {
-                queue.append((child, depth + 1))
+            if let children = values[7] as? [AXUIElement], !children.isEmpty {
+                let limit = min(children.count, 36)
+                for i in 0..<limit {
+                    queue.append((children[i], depth + 1))
+                }
             }
         }
         return results
     }
 
-    private func bestLabel(for elem: AXUIElement) -> String {
-        for attr in [
-            kAXTitleAttribute as CFString,
-            kAXDescriptionAttribute as CFString,
-            kAXPlaceholderValueAttribute as CFString,
-            kAXHelpAttribute as CFString,
-        ] {
-            if let s = axString(elem, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !s.isEmpty {
-                return s
+    private func firstNonEmpty(_ a: AnyObject, _ b: AnyObject, _ c: AnyObject) -> String {
+        for obj in [a, b, c] {
+            if let s = obj as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { return t }
             }
         }
         return ""
     }
 
-    private func axSafeValuePreview(_ elem: AXUIElement, role: String) -> String {
-        // Never leak contents of secure/password fields into prompts!
-        let subrole = axString(elem, kAXSubroleAttribute as CFString) ?? ""
+    private func decodeAXRect(posObj: AnyObject, sizeObj: AnyObject) -> CGRect? {
+        guard CFGetTypeID(posObj) == AXValueGetTypeID(),
+              CFGetTypeID(sizeObj) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue((posObj as! AXValue), .cgPoint, &pt),
+              AXValueGetValue((sizeObj as! AXValue), .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    private func axSafeValuePreview(_ elem: AXUIElement, role: String, subrole: String) -> String {
         if subrole == "AXSecureTextField" {
             return "[password]"
         }
-        guard role == "AXTextField" || role == "AXSearchField" || role == "AXCheckBox" || role == "AXSwitch" else {
-            return ""
-        }
+        guard Self.valueRoles.contains(role) else { return "" }
         if let s = axString(elem, kAXValueAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !s.isEmpty {
-            return String(s.prefix(40))
+            return String(s.prefix(36))
         }
         return ""
     }
@@ -155,33 +228,5 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
             return nil
         }
         return value as? String
-    }
-
-    private func axChildren(_ elem: AXUIElement) -> [AXUIElement] {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &value) == .success,
-              let arr = value as? [AXUIElement] else {
-            return []
-        }
-        return arr
-    }
-
-    private func axFrame(_ elem: AXUIElement) -> CGRect? {
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posRef, let sizeRef,
-              CFGetTypeID(posRef) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
-            return nil
-        }
-        var pt = CGPoint.zero
-        var sz = CGSize.zero
-        guard AXValueGetValue((posRef as! AXValue), .cgPoint, &pt),
-              AXValueGetValue((sizeRef as! AXValue), .cgSize, &sz) else {
-            return nil
-        }
-        return CGRect(origin: pt, size: sz)
     }
 }

@@ -127,14 +127,14 @@ final class AgentLoopTests: XCTestCase {
         backend.systemOneHandler = { _, knowledge, images, _, _ in
             if !images.isEmpty {
                 watchCount += 1
-                let doneProb = watchCount >= 2 ? 0.94 : 0.05
+                // In turbo mode Step 1 skips pre-action watch; first watch happens on Step 2 right after click!
                 return SystemOneResponse(
                     model: "sparkscore-d3",
                     answers: [
-                        "goal_achieved": SystemOneAnswer(type: "noul", noul: doneProb),
+                        "goal_achieved": SystemOneAnswer(type: "noul", noul: 0.94),
                         "action_took_effect": SystemOneAnswer(type: "noul", noul: 0.95),
                         "screen_blocker": SystemOneAnswer(type: "choice", choice: "none", confidence: 0.98),
-                        "next_route": SystemOneAnswer(type: "choice", choice: watchCount >= 2 ? "done" : "act_fast", confidence: 0.95),
+                        "next_route": SystemOneAnswer(type: "choice", choice: "done", confidence: 0.95),
                     ],
                     timing: SparkScoreTiming(engineMs: 158)
                 )
@@ -164,6 +164,7 @@ final class AgentLoopTests: XCTestCase {
         let outcome = await engine.runGoalAndWait("Click the Search button")
 
         XCTAssertEqual(backend.warmCount, 1)
+        XCTAssertEqual(watchCount, 1, "Turbo Step-1 fast path skips redundant pre-action watch; Step-2 watch verifies completion")
         XCTAssertEqual(backend.chatCalls.count, 1, "SparkScore early-exit should avoid a second Q435B call")
         XCTAssertEqual(backend.chatCalls[0].kvBank, 0)
         XCTAssertEqual(backend.chatCalls[0].reasoningEffort, "off")
@@ -216,14 +217,13 @@ final class AgentLoopTests: XCTestCase {
         }
 
         let engine = TripleLindyEngine(
-            config: TripleLindyConfig(speedMode: .turbo, maxSteps: 5),
+            config: TripleLindyConfig(speedMode: .balanced, maxSteps: 5),
             backend: backend,
             capturer: FakeCapturer(),
             contextProvider: FakeContextProvider(),
             actuator: actuator,
             enableTakeoverMonitor: false
         )
-
         let outcome = await engine.runGoalAndWait("Switch app theme")
         XCTAssertEqual(backend.chatCalls.count, 2)
         XCTAssertEqual(backend.chatCalls[0].kvBank, 1)
@@ -317,7 +317,7 @@ final class AgentLoopTests: XCTestCase {
         }
 
         let engine = TripleLindyEngine(
-            config: TripleLindyConfig(speedMode: .turbo, maxSteps: 3),
+            config: TripleLindyConfig(speedMode: .balanced, maxSteps: 3),
             backend: backend,
             capturer: FakeCapturer(),
             contextProvider: FakeContextProvider(),

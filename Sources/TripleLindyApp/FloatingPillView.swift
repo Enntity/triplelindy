@@ -240,7 +240,7 @@ struct FloatingPillView: View {
         .padding(.vertical, 4)
         .preferredColorScheme(.dark)
         .onAppear {
-            glitterURLText = engine.config.glitterURL.absoluteString
+            glitterURLText = engine.config.effectiveHubURL?.absoluteString ?? engine.config.glitterURL.absoluteString
             sparkscoreURLText = engine.config.sparkscoreURLOverride?.absoluteString ?? ""
             permissions = MacPermissions.currentStatus()
             updatePanelSize()
@@ -297,8 +297,15 @@ struct FloatingPillView: View {
                     active: engine.capabilities.llm,
                     detail: engine.lastQ435bTiming.map {
                         $0.tokPerSec > 0 ? String(format: "%.1f tok/s B%d", $0.tokPerSec, $0.kvBank) : "Bank \($0.kvBank)"
-                    } ?? "sparkqwen"
+                    } ?? "B\(engine.assignedPrimaryBank)"
                 )
+                if engine.config.effectiveHubURL != nil {
+                    boardChip(
+                        title: "Hub",
+                        active: engine.isConnected,
+                        detail: "B\(engine.assignedPrimaryBank) · \(engine.hubActiveClients)/3"
+                    )
+                }
                 Spacer()
                 Picker("", selection: Binding(
                     get: { engine.config.speedMode },
@@ -315,9 +322,9 @@ struct FloatingPillView: View {
                 .frame(width: 205)
             }
 
-            // Connection bar
+            // Connection bar (accepts ws://spark:8792/ws/dive binary Hub OR http://spark:8791 direct)
             HStack(spacing: 6) {
-                TextField("Glitter URL (http://spark:8791)", text: $glitterURLText)
+                TextField("Hub ws://spark:8792/ws/dive or http://spark:8791", text: $glitterURLText)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11.5, design: .monospaced))
                 TextField("SparkScore URL (optional)", text: $sparkscoreURLText)
@@ -459,8 +466,17 @@ struct FloatingPillView: View {
 
     private func applyConnectionSettings() {
         var cfg = engine.config
-        if let u = URL(string: glitterURLText.trimmingCharacters(in: .whitespacesAndNewlines)), u.scheme != nil {
-            cfg.glitterURL = u
+        let trimmed = glitterURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let u = URL(string: trimmed), let scheme = u.scheme?.lowercased() {
+            if scheme == "ws" || scheme == "wss" {
+                cfg.hubURLOverride = u
+                if let host = u.host, let httpFallback = URL(string: "http://\(host):8791") {
+                    cfg.glitterURL = httpFallback
+                }
+            } else {
+                cfg.hubURLOverride = nil
+                cfg.glitterURL = u
+            }
         }
         let scTrim = sparkscoreURLText.trimmingCharacters(in: .whitespacesAndNewlines)
         if scTrim.isEmpty {
