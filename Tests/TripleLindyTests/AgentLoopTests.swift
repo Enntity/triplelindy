@@ -153,7 +153,7 @@ final class AgentLoopTests: XCTestCase {
         }
 
         let engine = TripleLindyEngine(
-            config: TripleLindyConfig(speedMode: .turbo, maxSteps: 5),
+            config: TripleLindyConfig(speedMode: .turbo, maxSteps: 5, allowSparkScoreAutoComplete: true),
             backend: backend,
             capturer: FakeCapturer(),
             contextProvider: FakeContextProvider(),

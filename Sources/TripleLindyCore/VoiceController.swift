@@ -58,6 +58,11 @@ public final class VoiceController: ObservableObject, @unchecked Sendable {
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
         request.addsPunctuation = true
+        request.contextualStrings = [
+            "DGX Spark", "GB10", "TripleLindy", "Glitter", "SparkScore",
+            "Micro Center", "Claude Code", "Codex", "Terminal", "Ghostty",
+            "Safari", "Google Chrome", "System Settings", "GitHub",
+        ]
         // Allow Apple Speech to run on-device when cached without stalling if offline assets aren't installed.
         request.requiresOnDeviceRecognition = false
         self.recognitionRequest = request

@@ -150,7 +150,7 @@ public final class MacActuator: DesktopActuator, @unchecked Sendable {
             )
             postMouse(type: .mouseMoved, at: pt, button: .left)
             try await Task.sleep(nanoseconds: 5_000_000)
-            postScroll(dx: Int32(dx), dy: Int32(dy))
+            try await performScroll(dx: dx, dy: dy)
             return "Scrolled (\(dx), \(dy)) at (\(x), \(y))"
 
         case let .openApp(name):
@@ -237,10 +237,32 @@ public final class MacActuator: DesktopActuator, @unchecked Sendable {
         postMouse(type: .leftMouseUp, at: end, button: .left)
     }
 
-    private func postScroll(dx: Int32, dy: Int32) {
+    /// Interprets small magnitudes (`|delta| <= 20`) as scroll lines and larger magnitudes
+    /// (e.g. `-300`, `-500` emitted by vision models thinking in pixels) as clamped pixel deltas
+    /// split into 4 smooth micro-ticks so browsers never jump past the entire page in one frame.
+    private func performScroll(dx: Int, dy: Int) async throws {
+        let usePixels = abs(dx) > 20 || abs(dy) > 20
+        if !usePixels {
+            postScroll(dx: Int32(dx), dy: Int32(dy), units: .line)
+            return
+        }
+        let clampedX = max(-600, min(600, dx))
+        let clampedY = max(-600, min(600, dy))
+        let ticks = 4
+        for i in 0..<ticks {
+            let stepX = clampedX / ticks + (i == ticks - 1 ? clampedX % ticks : 0)
+            let stepY = clampedY / ticks + (i == ticks - 1 ? clampedY % ticks : 0)
+            postScroll(dx: Int32(stepX), dy: Int32(stepY), units: .pixel)
+            if i < ticks - 1 {
+                try await Task.sleep(nanoseconds: 6_000_000)
+            }
+        }
+    }
+
+    private func postScroll(dx: Int32, dy: Int32, units: CGScrollEventUnit = .line) {
         guard let ev = CGEvent(
             scrollWheelEvent2Source: sharedSource,
-            units: .line,
+            units: units,
             wheelCount: 2,
             wheel1: dy,
             wheel2: dx,

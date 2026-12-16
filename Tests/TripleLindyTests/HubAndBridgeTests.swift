@@ -211,7 +211,7 @@ final class HubAndBridgeTests: XCTestCase {
         let hub = FakeHub()
         let act = StubAct()
         let engine = TripleLindyEngine(
-            config: TripleLindyConfig(speedMode: .turbo, maxSteps: 4, enableContinuousCapture: false),
+            config: TripleLindyConfig(speedMode: .turbo, maxSteps: 4, allowSparkScoreAutoComplete: true, enableContinuousCapture: false),
             backend: hub,
             capturer: StubCap(),
             contextProvider: StubCtx(),

@@ -58,6 +58,10 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
     public var enableSafetyGate: Bool
     /// When true, SparkScore checks post-action frames for goal completion & blockers.
     public var enableVisionWatch: Bool
+    /// When true, allows SparkScore to terminate the loop immediately on high `goal_achieved`
+    /// without a final Q435B check. Defaults to `false` so Q435B always verifies at full resolution
+    /// and reports concrete answers (e.g. prices/status) in `done(text)`.
+    public var allowSparkScoreAutoComplete: Bool
     /// When true, live speech partials can trigger an early first step while the user keeps talking.
     public var enableEarlyStart: Bool
     /// When true, physical mouse movement (> threshold), click, or Escape immediately cancels the run.
@@ -103,6 +107,7 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         dryRun: Bool = false,
         enableSafetyGate: Bool = true,
         enableVisionWatch: Bool = true,
+        allowSparkScoreAutoComplete: Bool = false,
         enableEarlyStart: Bool = true,
         enableHumanTakeover: Bool = true,
         enableContinuousCapture: Bool = true,
@@ -133,6 +138,7 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         self.dryRun = dryRun
         self.enableSafetyGate = enableSafetyGate
         self.enableVisionWatch = enableVisionWatch
+        self.allowSparkScoreAutoComplete = allowSparkScoreAutoComplete
         self.enableEarlyStart = enableEarlyStart
         self.enableHumanTakeover = enableHumanTakeover
         self.enableContinuousCapture = enableContinuousCapture
@@ -167,6 +173,7 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         self.dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? d.dryRun
         self.enableSafetyGate = try c.decodeIfPresent(Bool.self, forKey: .enableSafetyGate) ?? d.enableSafetyGate
         self.enableVisionWatch = try c.decodeIfPresent(Bool.self, forKey: .enableVisionWatch) ?? d.enableVisionWatch
+        self.allowSparkScoreAutoComplete = try c.decodeIfPresent(Bool.self, forKey: .allowSparkScoreAutoComplete) ?? d.allowSparkScoreAutoComplete
         self.enableEarlyStart = try c.decodeIfPresent(Bool.self, forKey: .enableEarlyStart) ?? d.enableEarlyStart
         self.enableHumanTakeover = try c.decodeIfPresent(Bool.self, forKey: .enableHumanTakeover) ?? d.enableHumanTakeover
         self.enableContinuousCapture = try c.decodeIfPresent(Bool.self, forKey: .enableContinuousCapture) ?? d.enableContinuousCapture

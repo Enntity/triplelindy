@@ -332,7 +332,10 @@ public final class TripleLindyEngine: ObservableObject {
 
             // 2+3. Execute via Coalesced Single-RTT Binary Hub OR Direct Glitter HTTP/SSE!
             let useCompactProtocol = runUsesCompact
-            let allowDoneShortCircuit = lastActionSucceeded && stepsExecuted >= 1 && !lastActionWasObservational
+            let allowDoneShortCircuit = config.allowSparkScoreAutoComplete
+                && lastActionSucceeded
+                && stepsExecuted >= 1
+                && !lastActionWasObservational
             if let hub = backend as? any FastHubBackend {
                 do {
                     frameUploadCounter &+= 1
@@ -811,7 +814,12 @@ public final class TripleLindyEngine: ObservableObject {
                     default: return false
                     }
                 }()
-                if (isIdempotentOpen && consecutiveSameActionCount >= 2) || consecutiveSameActionCount >= 3 {
+                let isScroll: Bool = {
+                    if case .scroll = action { return true }
+                    return false
+                }()
+                let repeatLimit = isIdempotentOpen ? 2 : (isScroll ? 5 : 3)
+                if consecutiveSameActionCount >= repeatLimit {
                     consecutiveNoEffect += 2
                     let loopMsg = "Skipped duplicate action (\(actionSig)) — already executed on the previous step. Inspect the current screen and take a different action or call done."
                     appendLiveRunLog("step \(step) [\(frame.width)x\(frame.height) B\(kvBank):\(reasoningEffort)] LOOP-GUARD \(loopMsg)")
