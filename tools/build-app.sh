@@ -55,5 +55,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-echo "Built bundle: $APP_DIR"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+codesign --force --deep --sign "$CODESIGN_IDENTITY" --identifier ai.enntity.triplelindy "$APP_DIR"
+
+echo "Built bundle: $APP_DIR (signed with: $CODESIGN_IDENTITY)"
 echo "Launch with:  open \"$APP_DIR\""

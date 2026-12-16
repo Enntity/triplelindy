@@ -302,7 +302,6 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
     }
 
     public func startStreamIfSupported(maxWidth: Int) async {
-        guard CGPreflightScreenCaptureAccess() else { return }
         let targetDisplay = activeDisplayIDUnderCursor()
         if stream != nil, streamWidth == maxWidth, streamDisplayID == targetDisplay {
             return
@@ -499,9 +498,6 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         watchQuality: Double
     ) async throws -> (actionFrame: CapturedFrame, watchFrame: CapturedFrame?, timing: CaptureMicroTiming) {
         let t0 = ContinuousClock.now
-        guard CGPreflightScreenCaptureAccess() else {
-            throw ScreenCaptureError.permissionDenied
-        }
 
         // Fast path: grab the latest IOSurface CVPixelBuffer straight from our hot SCStream!
         let snapshot = stateLock.withLock { slot -> (UncheckedBox<CVPixelBuffer>?, CGRect, Int, Int, Date, UInt64, Double, CGDirectDisplayID) in
@@ -614,10 +610,21 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         }
 
         // Fallback one-shot capture (CLI `watch`, first cold frame, or display change).
-        let content = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        )
+        // Call ScreenCaptureKit directly instead of gating on CGPreflightScreenCaptureAccess(),
+        // which can report stale false positives on newer macOS builds.
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+        } catch {
+            let ns = error as NSError
+            if ns.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" && ns.code == -3801 {
+                throw ScreenCaptureError.permissionDenied
+            }
+            throw error
+        }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excludedWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
         guard let display = selectActiveDisplay(from: content.displays) else {

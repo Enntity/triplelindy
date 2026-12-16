@@ -2,13 +2,14 @@
 import Carbon
 import Foundation
 
-/// Registers global macOS hotkeys (`Option + Space` primary, plus `Control + Space` if unclaimed by
-/// macOS Input Sources, and `Control + Option + Space`) to summon TripleLindy from anywhere.
+/// Registers global macOS hotkeys (`Command + Shift + L` for Lindy, plus `Control + Option + Space`)
+/// to summon TripleLindy from anywhere without colliding with Spotlight (`⌘Space`), Grok (`⌥Space`),
+/// or macOS Input Sources (`⌃Space`).
 final class GlobalHotkeyManager {
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandlerRef: EventHandlerRef?
     private var callback: (() -> Void)?
-    public private(set) var activeShortcutLabel: String = "⌥Space"
+    public private(set) var activeShortcutLabel: String = "⌘⇧L"
 
     func registerControlSpace(onTrigger: @escaping () -> Void) {
         unregister()
@@ -35,17 +36,16 @@ final class GlobalHotkeyManager {
             &eventHandlerRef
         )
 
-        let candidates: [(id: UInt32, mods: UInt32, label: String)] = [
-            (1, UInt32(optionKey), "⌥Space"),
-            (2, UInt32(controlKey), "⌃Space"),
-            (3, UInt32(controlKey | optionKey), "⌃⌥Space"),
+        let candidates: [(id: UInt32, keyCode: UInt32, mods: UInt32, label: String)] = [
+            (1, UInt32(kVK_ANSI_L), UInt32(cmdKey | shiftKey), "⌘⇧L"),
+            (2, UInt32(kVK_Space), UInt32(controlKey | optionKey), "⌃⌥Space"),
         ]
         var registeredLabels: [String] = []
         for c in candidates {
             var ref: EventHotKeyRef?
             let hkID = EventHotKeyID(signature: OSType(0x544C_4E44), id: c.id) // 'TLND'
             let st = RegisterEventHotKey(
-                UInt32(kVK_Space),
+                c.keyCode,
                 c.mods,
                 hkID,
                 GetApplicationEventTarget(),
@@ -58,7 +58,7 @@ final class GlobalHotkeyManager {
             }
         }
         if !registeredLabels.isEmpty {
-            activeShortcutLabel = registeredLabels.prefix(2).joined(separator: " / ")
+            activeShortcutLabel = registeredLabels.joined(separator: " / ")
         }
     }
 
