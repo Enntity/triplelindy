@@ -31,6 +31,7 @@ public enum ScreenCaptureError: Error, LocalizedError, Sendable {
 /// Breakdown of Mac-side capture and encode micro-timings for telemetry and benchmarking.
 public struct CaptureMicroTiming: Equatable, Sendable {
     public var usedContinuousStream: Bool
+    public var isFoveated: Bool
     public var acquireMs: Double
     public var encodeActionMs: Double
     public var encodeWatchMs: Double
@@ -40,6 +41,7 @@ public struct CaptureMicroTiming: Equatable, Sendable {
 
     public init(
         usedContinuousStream: Bool = false,
+        isFoveated: Bool = false,
         acquireMs: Double = 0,
         encodeActionMs: Double = 0,
         encodeWatchMs: Double = 0,
@@ -48,12 +50,33 @@ public struct CaptureMicroTiming: Equatable, Sendable {
         watchBytes: Int = 0
     ) {
         self.usedContinuousStream = usedContinuousStream
+        self.isFoveated = isFoveated
         self.acquireMs = acquireMs
         self.encodeActionMs = encodeActionMs
         self.encodeWatchMs = encodeWatchMs
         self.diffDelta = diffDelta
         self.actionBytes = actionBytes
         self.watchBytes = watchBytes
+    }
+}
+
+/// Active frontmost-window capture crop used by foveated capture (`SCStreamConfiguration.sourceRect`).
+public struct FoveaRegion: Equatable, Sendable {
+    public var rect: CGRect
+    public var appName: String
+    public var displayBounds: CGRect
+    public var displayID: CGDirectDisplayID
+
+    public init(
+        rect: CGRect,
+        appName: String,
+        displayBounds: CGRect,
+        displayID: CGDirectDisplayID = CGMainDisplayID()
+    ) {
+        self.rect = rect
+        self.appName = appName
+        self.displayBounds = displayBounds
+        self.displayID = displayID
     }
 }
 
@@ -64,6 +87,9 @@ public protocol ScreenCapturer: Sendable {
     func currentFrameSequence() -> UInt64
     /// Waits for a visible screen update after an action (event-driven settle instead of blind sleep).
     func waitForVisualChange(afterSequence: UInt64, minDelta: Double, settleMs: Int, timeoutMs: Int) async -> Double
+    /// Returns a padded global display rect around the active frontmost window when foveating yields
+    /// meaningfully higher effective text resolution than capturing the entire display.
+    func activeWindowFovea(padding: CGFloat) -> FoveaRegion?
     func captureActiveDisplay(maxWidth: Int, jpegQuality: Double) async throws -> CapturedFrame
     func captureDualScale(
         actionMaxWidth: Int,
@@ -71,12 +97,21 @@ public protocol ScreenCapturer: Sendable {
         watchMaxWidth: Int,
         watchQuality: Double
     ) async throws -> (actionFrame: CapturedFrame, watchFrame: CapturedFrame?, timing: CaptureMicroTiming)
+    func captureDualScale(
+        actionMaxWidth: Int,
+        actionQuality: Double,
+        watchMaxWidth: Int,
+        watchQuality: Double,
+        focusRect: CGRect?,
+        focusedAppName: String
+    ) async throws -> (actionFrame: CapturedFrame, watchFrame: CapturedFrame?, timing: CaptureMicroTiming)
 }
 
 public extension ScreenCapturer {
     func startStreamIfSupported(maxWidth: Int) async {}
     func stopStream() async {}
     func currentFrameSequence() -> UInt64 { 0 }
+    func activeWindowFovea(padding: CGFloat) -> FoveaRegion? { nil }
     func waitForVisualChange(afterSequence: UInt64, minDelta: Double, settleMs: Int, timeoutMs: Int) async -> Double {
         try? await Task.sleep(nanoseconds: UInt64(max(20, min(settleMs, timeoutMs))) * 1_000_000)
         return 0
@@ -89,6 +124,21 @@ public extension ScreenCapturer {
     ) async throws -> (actionFrame: CapturedFrame, watchFrame: CapturedFrame?, timing: CaptureMicroTiming) {
         let f = try await captureActiveDisplay(maxWidth: actionMaxWidth, jpegQuality: actionQuality)
         return (f, f, CaptureMicroTiming(actionBytes: f.jpegData.count, watchBytes: f.jpegData.count))
+    }
+    func captureDualScale(
+        actionMaxWidth: Int,
+        actionQuality: Double,
+        watchMaxWidth: Int,
+        watchQuality: Double,
+        focusRect: CGRect?,
+        focusedAppName: String
+    ) async throws -> (actionFrame: CapturedFrame, watchFrame: CapturedFrame?, timing: CaptureMicroTiming) {
+        try await captureDualScale(
+            actionMaxWidth: actionMaxWidth,
+            actionQuality: actionQuality,
+            watchMaxWidth: watchMaxWidth,
+            watchQuality: watchQuality
+        )
     }
 }
 
@@ -264,7 +314,12 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
 
     private struct FrameSlot {
         var buffer: UncheckedBox<CVPixelBuffer>?
+        /// Full bounds of the active `SCDisplay`.
         var displayBounds: CGRect = .zero
+        /// Exact global rect that produced `buffer` (fovea crop or full `displayBounds`).
+        var capturedBounds: CGRect = .zero
+        /// Global rect currently configured on the live `SCStream`.
+        var configuredBounds: CGRect = .zero
         var width: Int = 0
         var height: Int = 0
         var capturedAt: Date = .distantPast
@@ -283,6 +338,10 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
     private var stream: SCStream?
     private var streamWidth: Int = 0
     private var streamDisplayID: CGDirectDisplayID = 0
+    private var streamFullBounds: CGRect = .zero
+    private var streamSourceRect: CGRect = .zero
+    private var streamTargetWidth: Int = 0
+    private var streamTargetHeight: Int = 0
 
     // Change notification waiter
     private struct WaiterState {
@@ -342,13 +401,94 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
             self.stream = newStream
             self.streamWidth = maxWidth
             self.streamDisplayID = display.displayID
+            self.streamFullBounds = display.frame
+            self.streamSourceRect = display.frame
+            self.streamTargetWidth = sized.width
+            self.streamTargetHeight = sized.height
             stateLock.withLock { slot in
                 slot.displayBounds = display.frame
+                slot.capturedBounds = display.frame
+                slot.configuredBounds = display.frame
                 slot.activeDisplayID = display.displayID
             }
         } catch {
             self.stream = nil
         }
+    }
+
+    public func activeWindowFovea(padding: CGFloat = 32) -> FoveaRegion? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let frontPID = front.processIdentifier
+        guard frontPID != ownPID else { return nil }
+
+        let appName = front.localizedName ?? ""
+        let lowerApp = appName.lowercased()
+        if lowerApp == "finder" || lowerApp == "dock" || lowerApp == "loginwindow" || lowerApp == "windowserver" {
+            return nil
+        }
+
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+
+        var rawWinRect: CGRect?
+        for entry in infoList {
+            guard let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber,
+                  pidNum.int32Value == frontPID else {
+                continue
+            }
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0 else { continue }
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.1 else { continue }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 320, rect.height >= 220 else {
+                continue
+            }
+            rawWinRect = rect
+            break
+        }
+
+        guard let winRect = rawWinRect else { return nil }
+
+        let center = CGPoint(x: winRect.midX, y: winRect.midY)
+        var did: CGDirectDisplayID = CGMainDisplayID()
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(center, 1, &did, &count) != .success || count == 0 {
+            did = CGMainDisplayID()
+        }
+        let dispBounds = CGDisplayBounds(did)
+        guard dispBounds.width > 0, dispBounds.height > 0 else { return nil }
+
+        // Only foveate when the active window is meaningfully narrower or shorter than the display
+        // (e.g. a 1400x950 browser window on a 3840x1080 32:9 monitor, or a tiled window on 4K/5K).
+        let clippedWin = winRect.intersection(dispBounds)
+        guard !clippedWin.isNull, clippedWin.width >= 320, clippedWin.height >= 220 else { return nil }
+        guard clippedWin.width < dispBounds.width * 0.80 || clippedWin.height < dispBounds.height * 0.80 else {
+            return nil
+        }
+
+        var padded = clippedWin.insetBy(dx: -padding, dy: -padding)
+        // If the window sits near the top of the display, extend to the top edge so the macOS menu bar stays visible.
+        if padded.minY - dispBounds.minY <= 48 {
+            let deltaTop = padded.minY - dispBounds.minY
+            padded.origin.y = dispBounds.minY
+            padded.size.height += deltaTop
+        }
+        let clamped = padded.intersection(dispBounds).integral
+        guard !clamped.isNull, clamped.width >= 320, clamped.height >= 220 else { return nil }
+
+        return FoveaRegion(
+            rect: clamped,
+            appName: appName,
+            displayBounds: dispBounds,
+            displayID: did
+        )
     }
 
     public func stopStream() async {
@@ -399,6 +539,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
             slot.buffer = pbBox
             slot.width = w
             slot.height = h
+            slot.capturedBounds = slot.configuredBounds.isEmpty ? slot.displayBounds : slot.configuredBounds
             slot.capturedAt = now
             slot.sequence &+= 1
             slot.luma = luma
@@ -497,23 +638,125 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         watchMaxWidth: Int,
         watchQuality: Double
     ) async throws -> (actionFrame: CapturedFrame, watchFrame: CapturedFrame?, timing: CaptureMicroTiming) {
+        try await captureDualScale(
+            actionMaxWidth: actionMaxWidth,
+            actionQuality: actionQuality,
+            watchMaxWidth: watchMaxWidth,
+            watchQuality: watchQuality,
+            focusRect: nil,
+            focusedAppName: ""
+        )
+    }
+
+    public func captureDualScale(
+        actionMaxWidth: Int,
+        actionQuality: Double,
+        watchMaxWidth: Int,
+        watchQuality: Double,
+        focusRect: CGRect?,
+        focusedAppName: String
+    ) async throws -> (actionFrame: CapturedFrame, watchFrame: CapturedFrame?, timing: CaptureMicroTiming) {
         let t0 = ContinuousClock.now
+        let currentDisplay = activeDisplayID(for: focusRect)
+
+        // If our continuous SCStream is active on the target display, dynamically update its
+        // `sourceRect` whenever switching between full-display and foveated active-window mode.
+        if let active = stream,
+           streamDisplayID == currentDisplay,
+           !streamFullBounds.isEmpty {
+            let desiredGlobal: CGRect
+            let isFoveatedNow: Bool
+            if let f = focusRect {
+                let clipped = f.intersection(streamFullBounds).integral
+                if !clipped.isNull, clipped.width >= 320, clipped.height >= 220 {
+                    desiredGlobal = clipped
+                    isFoveatedNow = !rectsClose(clipped, streamFullBounds, tol: 16)
+                } else {
+                    desiredGlobal = streamFullBounds
+                    isFoveatedNow = false
+                }
+            } else {
+                desiredGlobal = streamFullBounds
+                isFoveatedNow = false
+            }
+
+            let desiredStreamSize = CoordinateMapper.alignedCaptureSize(
+                sourceWidth: Int(desiredGlobal.width),
+                sourceHeight: Int(desiredGlobal.height),
+                maxWidth: isFoveatedNow ? max(actionMaxWidth, 896) : max(actionMaxWidth, streamWidth)
+            )
+            let needsReconfig = !rectsClose(streamSourceRect, desiredGlobal, tol: 16)
+                || streamTargetWidth < min(actionMaxWidth, desiredStreamSize.width)
+
+            if needsReconfig {
+                let cfg = SCStreamConfiguration()
+                cfg.width = desiredStreamSize.width
+                cfg.height = desiredStreamSize.height
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+                cfg.queueDepth = 2
+                cfg.showsCursor = true
+                cfg.capturesAudio = false
+                cfg.scalesToFit = true
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                if isFoveatedNow {
+                    cfg.sourceRect = CGRect(
+                        x: desiredGlobal.origin.x - streamFullBounds.origin.x,
+                        y: desiredGlobal.origin.y - streamFullBounds.origin.y,
+                        width: desiredGlobal.width,
+                        height: desiredGlobal.height
+                    )
+                } else {
+                    cfg.sourceRect = .zero
+                }
+
+                if (try? await active.updateConfiguration(cfg)) != nil {
+                    self.streamSourceRect = desiredGlobal
+                    self.streamTargetWidth = desiredStreamSize.width
+                    self.streamTargetHeight = desiredStreamSize.height
+                    let seqMark = stateLock.withLock { slot -> UInt64 in
+                        slot.configuredBounds = desiredGlobal
+                        slot.luma = nil
+                        return slot.sequence
+                    }
+                    // Wait briefly (up to ~130 ms) for the first post-reconfig frame to arrive on the stream.
+                    for _ in 0..<13 {
+                        let ready = stateLock.withLock { slot -> Bool in
+                            slot.sequence > seqMark
+                                && slot.width == desiredStreamSize.width
+                                && slot.height == desiredStreamSize.height
+                        }
+                        if ready { break }
+                        try? await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                }
+            }
+        }
 
         // Fast path: grab the latest IOSurface CVPixelBuffer straight from our hot SCStream!
-        let snapshot = stateLock.withLock { slot -> (UncheckedBox<CVPixelBuffer>?, CGRect, Int, Int, Date, UInt64, Double, CGDirectDisplayID) in
-            (slot.buffer, slot.displayBounds, slot.width, slot.height, slot.capturedAt,
+        let snapshot = stateLock.withLock { slot -> (UncheckedBox<CVPixelBuffer>?, CGRect, CGRect, Int, Int, Date, UInt64, Double, CGDirectDisplayID) in
+            (slot.buffer, slot.capturedBounds, slot.displayBounds, slot.width, slot.height, slot.capturedAt,
              slot.luma?.fingerprint ?? 0, slot.deltaFromPrev, slot.activeDisplayID)
         }
 
-        let currentDisplay = activeDisplayIDUnderCursor()
+        let expectedRect: CGRect = {
+            if let f = focusRect, !snapshot.2.isEmpty {
+                let c = f.intersection(snapshot.2).integral
+                if !c.isNull, c.width >= 320, c.height >= 220 { return c }
+            }
+            return snapshot.2
+        }()
+
         if let pb = snapshot.0?.value,
-           snapshot.7 == currentDisplay,
-           Date().timeIntervalSince(snapshot.4) < 0.75,
-           snapshot.2 >= min(actionMaxWidth, 640) {
+           snapshot.8 == currentDisplay,
+           !snapshot.1.isEmpty,
+           rectsClose(snapshot.1, expectedRect, tol: 18),
+           Date().timeIntervalSince(snapshot.5) < 0.75,
+           snapshot.3 >= min(actionMaxWidth, 640) {
             let acquireMs = elapsedMs(since: t0)
+            let isFoveatedFrame = !rectsClose(snapshot.1, snapshot.2, tol: 16)
             let actionSize = CoordinateMapper.alignedCaptureSize(
-                sourceWidth: Int(snapshot.1.width > 0 ? snapshot.1.width : CGFloat(snapshot.2)),
-                sourceHeight: Int(snapshot.1.height > 0 ? snapshot.1.height : CGFloat(snapshot.3)),
+                sourceWidth: Int(snapshot.1.width > 0 ? snapshot.1.width : CGFloat(snapshot.3)),
+                sourceHeight: Int(snapshot.1.height > 0 ? snapshot.1.height : CGFloat(snapshot.4)),
                 maxWidth: actionMaxWidth
             )
             let watchSize: (width: Int, height: Int, visualTokens: Int)? = watchMaxWidth > 0
@@ -526,7 +769,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
             let needSeparateWatch = watchSize != nil
                 && (watchSize!.width != actionSize.width || watchSize!.height != actionSize.height)
 
-            // Encode action (1024px) and watch (640px) JPEGs in PARALLEL across two Metal contexts!
+            // Encode action and watch JPEGs in PARALLEL across two Metal contexts!
             let pbBox = UncheckedBox(value: pb)
             let (actionJpegOpt, encActionMs, watchJpegOpt, encWatchMs): (Data?, Double, Data?, Double) =
                 await withCheckedContinuation { cont in
@@ -577,8 +820,11 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
                 width: actionSize.width,
                 height: actionSize.height,
                 displayBounds: snapshot.1,
-                capturedAt: snapshot.4,
-                fingerprint: snapshot.5
+                fullDisplayBounds: snapshot.2,
+                isFoveated: isFoveatedFrame,
+                focusedAppName: isFoveatedFrame ? focusedAppName : "",
+                capturedAt: snapshot.5,
+                fingerprint: snapshot.6
             )
 
             var watchFrame: CapturedFrame? = nil
@@ -591,25 +837,29 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
                         width: ws.width,
                         height: ws.height,
                         displayBounds: snapshot.1,
-                        capturedAt: snapshot.4,
-                        fingerprint: snapshot.5
+                        fullDisplayBounds: snapshot.2,
+                        isFoveated: isFoveatedFrame,
+                        focusedAppName: isFoveatedFrame ? focusedAppName : "",
+                        capturedAt: snapshot.5,
+                        fingerprint: snapshot.6
                     )
                 }
             }
 
             let timing = CaptureMicroTiming(
                 usedContinuousStream: true,
+                isFoveated: isFoveatedFrame,
                 acquireMs: acquireMs,
                 encodeActionMs: encActionMs,
                 encodeWatchMs: encWatchMs,
-                diffDelta: snapshot.6,
+                diffDelta: snapshot.7,
                 actionBytes: actionJpeg.count,
                 watchBytes: watchFrame?.jpegData.count ?? 0
             )
             return (actionFrame, watchFrame, timing)
         }
 
-        // Fallback one-shot capture (CLI `watch`, first cold frame, or display change).
+        // Fallback one-shot capture (CLI `watch`, first cold frame, static-window fovea reconfig, or display change).
         // Call ScreenCaptureKit directly instead of gating on CGPreflightScreenCaptureAccess(),
         // which can report stale false positives on newer macOS builds.
         let content: SCShareableContent
@@ -627,14 +877,30 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excludedWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
-        guard let display = selectActiveDisplay(from: content.displays) else {
+        guard let display = selectActiveDisplay(from: content.displays, preferredID: currentDisplay) else {
             throw ScreenCaptureError.noDisplayFound
         }
 
-        let displayBounds = display.frame
+        let fullBounds = display.frame
+        let captureRect: CGRect
+        let isFoveatedFrame: Bool
+        if let f = focusRect {
+            let clipped = f.intersection(fullBounds).integral
+            if !clipped.isNull, clipped.width >= 320, clipped.height >= 220, !rectsClose(clipped, fullBounds, tol: 16) {
+                captureRect = clipped
+                isFoveatedFrame = true
+            } else {
+                captureRect = fullBounds
+                isFoveatedFrame = false
+            }
+        } else {
+            captureRect = fullBounds
+            isFoveatedFrame = false
+        }
+
         let actionSize = CoordinateMapper.alignedCaptureSize(
-            sourceWidth: display.width,
-            sourceHeight: display.height,
+            sourceWidth: Int(captureRect.width),
+            sourceHeight: Int(captureRect.height),
             maxWidth: actionMaxWidth
         )
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
@@ -645,6 +911,14 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         cfg.capturesAudio = false
         cfg.scalesToFit = true
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        if isFoveatedFrame {
+            cfg.sourceRect = CGRect(
+                x: captureRect.origin.x - fullBounds.origin.x,
+                y: captureRect.origin.y - fullBounds.origin.y,
+                width: captureRect.width,
+                height: captureRect.height
+            )
+        }
 
         let cgImage = try await SCScreenshotManager.captureImage(
             contentFilter: filter,
@@ -668,7 +942,10 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
             jpegData: actionJpeg,
             width: actionSize.width,
             height: actionSize.height,
-            displayBounds: displayBounds,
+            displayBounds: captureRect,
+            fullDisplayBounds: fullBounds,
+            isFoveated: isFoveatedFrame,
+            focusedAppName: isFoveatedFrame ? focusedAppName : "",
             capturedAt: now,
             fingerprint: UInt64(actionJpeg.count)
         )
@@ -693,7 +970,10 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
                     jpegData: wJpeg,
                     width: watchSize.width,
                     height: watchSize.height,
-                    displayBounds: displayBounds,
+                    displayBounds: captureRect,
+                    fullDisplayBounds: fullBounds,
+                    isFoveated: isFoveatedFrame,
+                    focusedAppName: isFoveatedFrame ? focusedAppName : "",
                     capturedAt: now,
                     fingerprint: UInt64(wJpeg.count)
                 )
@@ -702,6 +982,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
 
         let timing = CaptureMicroTiming(
             usedContinuousStream: false,
+            isFoveated: isFoveatedFrame,
             acquireMs: acquireMs,
             encodeActionMs: encActionMs,
             encodeWatchMs: encWatchMs,
@@ -722,6 +1003,25 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         cont?.resume(returning: delta)
     }
 
+    private func rectsClose(_ a: CGRect, _ b: CGRect, tol: CGFloat) -> Bool {
+        abs(a.origin.x - b.origin.x) <= tol
+            && abs(a.origin.y - b.origin.y) <= tol
+            && abs(a.width - b.width) <= tol
+            && abs(a.height - b.height) <= tol
+    }
+
+    private func activeDisplayID(for focusRect: CGRect?) -> CGDirectDisplayID {
+        if let f = focusRect {
+            let center = CGPoint(x: f.midX, y: f.midY)
+            var count: UInt32 = 0
+            var did: CGDirectDisplayID = 0
+            if CGGetDisplaysWithPoint(center, 1, &did, &count) == .success && count > 0 {
+                return did
+            }
+        }
+        return activeDisplayIDUnderCursor()
+    }
+
     private func activeDisplayIDUnderCursor() -> CGDirectDisplayID {
         if let loc = CGEvent(source: nil)?.location {
             var count: UInt32 = 0
@@ -733,9 +1033,9 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         return CGMainDisplayID()
     }
 
-    private func selectActiveDisplay(from displays: [SCDisplay]) -> SCDisplay? {
+    private func selectActiveDisplay(from displays: [SCDisplay], preferredID: CGDirectDisplayID? = nil) -> SCDisplay? {
         guard !displays.isEmpty else { return nil }
-        let targetID = activeDisplayIDUnderCursor()
+        let targetID = preferredID ?? activeDisplayIDUnderCursor()
         return displays.first(where: { $0.displayID == targetID })
             ?? displays.first(where: { $0.displayID == CGMainDisplayID() })
             ?? displays.first

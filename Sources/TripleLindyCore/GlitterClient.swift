@@ -102,6 +102,9 @@ public struct ParsedToolCall: Equatable, Sendable {
         case "clear_annotations":
             return .clearAnnotations
 
+        case "overview":
+            return .overview
+
         case "wait":
             let ms = max(100, min(5000, intArg(args["ms"]) ?? 500))
             return .wait(ms: ms)

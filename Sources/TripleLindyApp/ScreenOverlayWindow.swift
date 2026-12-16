@@ -67,21 +67,62 @@ struct ScreenOverlayView: View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
                 if engine.phase.isRunning {
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.cyan.opacity(0.65),
-                                    Color.blue.opacity(0.45),
-                                    Color.mint.opacity(0.65),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 3
-                        )
-                        .padding(2)
+                    if let focus = engine.activeFocusBounds,
+                       engine.activeDisplayBounds.width > 0,
+                       engine.activeDisplayBounds.height > 0 {
+                        let fx = ((focus.origin.x - engine.activeDisplayBounds.origin.x) / engine.activeDisplayBounds.width) * geo.size.width
+                        let fy = ((focus.origin.y - engine.activeDisplayBounds.origin.y) / engine.activeDisplayBounds.height) * geo.size.height
+                        let fw = (focus.width / engine.activeDisplayBounds.width) * geo.size.width
+                        let fh = (focus.height / engine.activeDisplayBounds.height) * geo.size.height
+
+                        ZStack(alignment: .topLeading) {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.cyan.opacity(0.75),
+                                            Color.mint.opacity(0.65),
+                                            Color.blue.opacity(0.55),
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 2.5
+                                )
+                            if !engine.activeFocusAppName.isEmpty {
+                                Text("Fovea · \(engine.activeFocusAppName)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        Capsule()
+                                            .fill(Color.black.opacity(0.76))
+                                            .overlay(Capsule().stroke(Color.cyan.opacity(0.65), lineWidth: 1))
+                                    )
+                                    .padding(8)
+                            }
+                        }
+                        .frame(width: max(40, fw), height: max(40, fh))
+                        .position(x: fx + fw * 0.5, y: fy + fh * 0.5)
                         .allowsHitTesting(false)
+                    } else {
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.cyan.opacity(0.65),
+                                        Color.blue.opacity(0.45),
+                                        Color.mint.opacity(0.65),
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 3
+                            )
+                            .padding(2)
+                            .allowsHitTesting(false)
+                    }
                 }
 
                 // Persistent on-screen visual annotations (`annotate` tool).

@@ -22,7 +22,7 @@ public enum SystemPrompts {
     Coordinates are integers 0..1000 (0,0 top-left; 1000,1000 bottom-right). Cross-check AX element centers when provided.
     Never solve CAPTCHAs or enter passwords/2FA; use ask("...") instead.
     Reply with EXACTLY ONE compact action line and nothing else:
-    click(x,y) | rclick(x,y) | dclick(x,y) | move(x,y) | drag(x1,y1,x2,y2) | scroll(x,y,dy) | type("text",enter0or1) | key("cmd+l") | open("App") | url("https://...") | annotate(x,y,"label") | clear() | wait(ms) | speak("text") | ask("question") | done("summary")
+    click(x,y) | rclick(x,y) | dclick(x,y) | move(x,y) | drag(x1,y1,x2,y2) | scroll(x,y,dy) | type("text",enter0or1) | key("cmd+l") | open("App") | url("https://...") | annotate(x,y,"label") | clear() | overview() | wait(ms) | speak("text") | ask("question") | done("summary")
     """
 
     public static let q435bSystemPrompt: String = """
@@ -36,6 +36,7 @@ public enum SystemPrompts {
 
     Speed and tool discipline:
     - Prefer fast native shortcuts when cleaner than multi-clicking: `open_app`, `open_url`, and `hotkey` (e.g. ["cmd","l"] to focus a browser address bar, ["cmd","space"] for Spotlight, ["cmd","k"] for command palettes).
+    - When the screenshot is zoomed into the active window (foveated view) and you need to inspect another window, the Dock, or the full desktop, call `overview`.
     - Emit ONE decisive action (or a tightly coupled pair such as clicking a field and typing into it) per turn, then inspect the updated screen.
     - When the user asks "where is X" or wants visual guidance, call `annotate` to draw a live ring/box/arrow on screen.
     - Never attempt to solve CAPTCHAs, click anti-bot checkboxes, or enter passwords/2FA codes; call `ask_user` instead.
@@ -147,6 +148,12 @@ public enum SystemPrompts {
             required: []
         ),
         toolDef(
+            name: "overview",
+            description: "Zoom out from the focused active-window crop to capture the full macOS display on the next step.",
+            properties: [:],
+            required: []
+        ),
+        toolDef(
             name: "wait",
             description: "Wait briefly for a page load, animation, or command output before checking the screen again.",
             properties: [
@@ -210,7 +217,12 @@ public enum SystemPrompts {
         messages.append(contentsOf: textHistory)
 
         var obsLines: [String] = []
-        obsLines.append("Live screen frame (step \(stepNumber), \(currentFrame.width)x\(currentFrame.height) mapped to 0..1000 grid).")
+        if currentFrame.isFoveated {
+            let appTag = currentFrame.focusedAppName.isEmpty ? "active window" : currentFrame.focusedAppName
+            obsLines.append("Focused window frame (\(appTag), step \(stepNumber), \(currentFrame.width)x\(currentFrame.height) mapped to 0..1000 of this window; call overview() to see full display).")
+        } else {
+            obsLines.append("Full display frame (step \(stepNumber), \(currentFrame.width)x\(currentFrame.height) mapped to 0..1000 grid).")
+        }
         let axSummary = desktopContext.compactPromptSummary()
         if !axSummary.isEmpty {
             obsLines.append(axSummary)
@@ -498,6 +510,8 @@ public enum SystemPrompts {
                 ])))
             case "clear", "clear_annotations":
                 out.append(ParsedToolCall(id: callId, name: "clear_annotations", argumentsJSON: "{}"))
+            case "overview", "full_screen", "zoom_out":
+                out.append(ParsedToolCall(id: callId, name: "overview", argumentsJSON: "{}"))
             case "wait":
                 out.append(ParsedToolCall(id: callId, name: "wait", argumentsJSON: json(["ms": max(50, intArg(0, default: 250))])))
             case "speak":

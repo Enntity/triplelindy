@@ -27,7 +27,7 @@ public enum ActuatorError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .accessibilityDenied:
-            return "Accessibility permission is required to click and type. Enable TripleLindy in System Settings > Privacy & Security > Accessibility."
+            return "Desktop control permission is required to click and type. Enable TripleLindy in System Settings > Privacy & Security > Device Control and Data Access (Accessibility on earlier macOS)."
         case let .invalidURL(u):
             return "Invalid URL: \(u)"
         case let .appNotFound(name):
@@ -172,7 +172,7 @@ public final class MacActuator: DesktopActuator, @unchecked Sendable {
             try await Task.sleep(nanoseconds: clamped * 1_000_000)
             return "Waited \(clamped) ms"
 
-        case .annotate, .clearAnnotations, .speak, .askUser, .done:
+        case .annotate, .clearAnnotations, .overview, .speak, .askUser, .done:
             return action.shortDescription
         }
     }

@@ -391,18 +391,22 @@ struct FloatingPillView: View {
             }
 
             // Feature toggles & permissions
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Toggle("Dry run", isOn: Binding(
                     get: { engine.config.dryRun },
                     set: { engine.config.dryRun = $0; try? engine.config.save() }
                 ))
-                Toggle("Safety gate", isOn: Binding(
+                Toggle("Safety", isOn: Binding(
                     get: { engine.config.enableSafetyGate },
                     set: { engine.config.enableSafetyGate = $0; try? engine.config.save() }
                 ))
                 Toggle("Early start", isOn: Binding(
                     get: { engine.config.enableEarlyStart },
                     set: { engine.config.enableEarlyStart = $0; try? engine.config.save() }
+                ))
+                Toggle("Fovea", isOn: Binding(
+                    get: { engine.config.enableFoveatedCapture },
+                    set: { engine.config.enableFoveatedCapture = $0; try? engine.config.save() }
                 ))
                 Spacer()
                 if !permissions.readyForDesktopControl {

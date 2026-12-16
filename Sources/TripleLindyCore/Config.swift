@@ -65,6 +65,12 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
     /// When true, keeps a continuous ScreenCaptureKit SCStream hot during sessions for <5 ms capture
     /// and event-driven UI settle detection instead of fixed post-action sleeps.
     public var enableContinuousCapture: Bool
+    /// When true, dynamically focuses ScreenCaptureKit (`SCStreamConfiguration.sourceRect`) around the
+    /// active frontmost window on wide/ultrawide displays for 3–4× sharper text and fewer ViT tokens,
+    /// zooming back out to full display automatically on `overview()` or retries.
+    public var enableFoveatedCapture: Bool
+    /// 32-aligned capture width when foveated onto an active window (896px ≈ 530 ViT tokens).
+    public var foveaCaptureWidth: Int
     /// When true, short status phrases are spoken back.
     public var speakFeedback: Bool
     /// Probability threshold for SparkScore `needs_confirm` to pause and prompt the user.
@@ -100,6 +106,8 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         enableEarlyStart: Bool = true,
         enableHumanTakeover: Bool = true,
         enableContinuousCapture: Bool = true,
+        enableFoveatedCapture: Bool = true,
+        foveaCaptureWidth: Int = 896,
         speakFeedback: Bool = false,
         confirmThreshold: Double = 0.55,
         goalDoneThreshold: Double = 0.86,
@@ -128,12 +136,48 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         self.enableEarlyStart = enableEarlyStart
         self.enableHumanTakeover = enableHumanTakeover
         self.enableContinuousCapture = enableContinuousCapture
+        self.enableFoveatedCapture = enableFoveatedCapture
+        self.foveaCaptureWidth = foveaCaptureWidth
         self.speakFeedback = speakFeedback
         self.confirmThreshold = confirmThreshold
         self.goalDoneThreshold = goalDoneThreshold
         self.customSafetyPolicy = customSafetyPolicy
         self.takeoverMouseThresholdPx = takeoverMouseThresholdPx
         self.clientId = clientId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let d = TripleLindyConfig()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.glitterURL = try c.decodeIfPresent(URL.self, forKey: .glitterURL) ?? d.glitterURL
+        self.q435bURLOverride = try c.decodeIfPresent(URL.self, forKey: .q435bURLOverride)
+        self.sparkscoreURLOverride = try c.decodeIfPresent(URL.self, forKey: .sparkscoreURLOverride)
+        self.hubURLOverride = try c.decodeIfPresent(URL.self, forKey: .hubURLOverride)
+        self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey)
+        self.q435bModel = try c.decodeIfPresent(String.self, forKey: .q435bModel) ?? d.q435bModel
+        self.sparkscoreModel = try c.decodeIfPresent(String.self, forKey: .sparkscoreModel) ?? d.sparkscoreModel
+        self.speedMode = try c.decodeIfPresent(DiveSpeedMode.self, forKey: .speedMode) ?? d.speedMode
+        self.maxSteps = try c.decodeIfPresent(Int.self, forKey: .maxSteps) ?? d.maxSteps
+        self.maxCaptureWidth = try c.decodeIfPresent(Int.self, forKey: .maxCaptureWidth) ?? d.maxCaptureWidth
+        self.carefulCaptureWidth = try c.decodeIfPresent(Int.self, forKey: .carefulCaptureWidth) ?? d.carefulCaptureWidth
+        self.watchCaptureWidth = try c.decodeIfPresent(Int.self, forKey: .watchCaptureWidth) ?? d.watchCaptureWidth
+        self.jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? d.jpegQuality
+        self.watchJpegQuality = try c.decodeIfPresent(Double.self, forKey: .watchJpegQuality) ?? d.watchJpegQuality
+        self.useCompactReflexProtocol = try c.decodeIfPresent(Bool.self, forKey: .useCompactReflexProtocol) ?? d.useCompactReflexProtocol
+        self.dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? d.dryRun
+        self.enableSafetyGate = try c.decodeIfPresent(Bool.self, forKey: .enableSafetyGate) ?? d.enableSafetyGate
+        self.enableVisionWatch = try c.decodeIfPresent(Bool.self, forKey: .enableVisionWatch) ?? d.enableVisionWatch
+        self.enableEarlyStart = try c.decodeIfPresent(Bool.self, forKey: .enableEarlyStart) ?? d.enableEarlyStart
+        self.enableHumanTakeover = try c.decodeIfPresent(Bool.self, forKey: .enableHumanTakeover) ?? d.enableHumanTakeover
+        self.enableContinuousCapture = try c.decodeIfPresent(Bool.self, forKey: .enableContinuousCapture) ?? d.enableContinuousCapture
+        self.enableFoveatedCapture = try c.decodeIfPresent(Bool.self, forKey: .enableFoveatedCapture) ?? d.enableFoveatedCapture
+        self.foveaCaptureWidth = try c.decodeIfPresent(Int.self, forKey: .foveaCaptureWidth) ?? d.foveaCaptureWidth
+        self.speakFeedback = try c.decodeIfPresent(Bool.self, forKey: .speakFeedback) ?? d.speakFeedback
+        self.confirmThreshold = try c.decodeIfPresent(Double.self, forKey: .confirmThreshold) ?? d.confirmThreshold
+        self.goalDoneThreshold = try c.decodeIfPresent(Double.self, forKey: .goalDoneThreshold) ?? d.goalDoneThreshold
+        self.customSafetyPolicy = try c.decodeIfPresent(String.self, forKey: .customSafetyPolicy) ?? d.customSafetyPolicy
+        self.takeoverMouseThresholdPx = try c.decodeIfPresent(Double.self, forKey: .takeoverMouseThresholdPx) ?? d.takeoverMouseThresholdPx
+        self.clientId = try c.decodeIfPresent(String.self, forKey: .clientId) ?? d.clientId
     }
 
     public var effectiveQ435bURL: URL {
@@ -208,6 +252,12 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         }
         if let comp = env["TRIPLELINDY_COMPACT_PROTOCOL"], ["0", "false", "no"].contains(comp.lowercased()) {
             cfg.useCompactReflexProtocol = false
+        }
+        if let fov = env["TRIPLELINDY_FOVEATED_CAPTURE"], ["0", "false", "no"].contains(fov.lowercased()) {
+            cfg.enableFoveatedCapture = false
+        }
+        if let fwStr = env["TRIPLELINDY_FOVEA_WIDTH"], let fw = Int(fwStr), fw >= 512 {
+            cfg.foveaCaptureWidth = fw
         }
         return cfg
     }

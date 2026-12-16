@@ -290,6 +290,7 @@ public enum ComputerAction: Equatable, Sendable {
     case openURL(url: String)
     case annotate(x: Int, y: Int, width: Int, height: Int, label: String, style: AnnotationStyle)
     case clearAnnotations
+    case overview
     case wait(ms: Int)
     case speak(text: String)
     case askUser(question: String)
@@ -319,6 +320,8 @@ public enum ComputerAction: Equatable, Sendable {
             return "Annotate (\(style.rawValue)) \"\(label)\""
         case .clearAnnotations:
             return "Clear annotations"
+        case .overview:
+            return "Zoom out to full display"
         case let .wait(ms):
             return "Wait \(ms) ms"
         case let .speak(text):
@@ -332,7 +335,7 @@ public enum ComputerAction: Equatable, Sendable {
 
     public var isPurelyObservationalOrControl: Bool {
         switch self {
-        case .annotate, .clearAnnotations, .wait, .speak, .askUser, .done, .move:
+        case .annotate, .clearAnnotations, .overview, .wait, .speak, .askUser, .done, .move:
             return true
         default:
             return false
@@ -341,7 +344,7 @@ public enum ComputerAction: Equatable, Sendable {
 
     public var isReadOnlyOrNavigation: Bool {
         switch self {
-        case .scroll, .move, .annotate, .clearAnnotations, .wait, .speak, .askUser, .done:
+        case .scroll, .move, .annotate, .clearAnnotations, .overview, .wait, .speak, .askUser, .done:
             return true
         default:
             return false
@@ -411,7 +414,15 @@ public struct CapturedFrame: Equatable, Sendable {
     public var jpegData: Data
     public var width: Int
     public var height: Int
+    /// Global display rect corresponding to this frame's `0..1000` coordinate grid
+    /// (equals the focused active-window crop when `isFoveated == true`, or the full display otherwise).
     public var displayBounds: CGRect
+    /// Full bounds of the monitor containing this frame (always the complete `SCDisplay.frame`).
+    public var fullDisplayBounds: CGRect
+    /// True when ScreenCaptureKit cropped tightly onto the active frontmost window (`sourceRect`).
+    public var isFoveated: Bool
+    /// Name of the frontmost app when `isFoveated == true`.
+    public var focusedAppName: String
     public var capturedAt: Date
     public var fingerprint: UInt64
 
@@ -420,6 +431,9 @@ public struct CapturedFrame: Equatable, Sendable {
         width: Int,
         height: Int,
         displayBounds: CGRect,
+        fullDisplayBounds: CGRect? = nil,
+        isFoveated: Bool = false,
+        focusedAppName: String = "",
         capturedAt: Date = Date(),
         fingerprint: UInt64 = 0
     ) {
@@ -427,6 +441,9 @@ public struct CapturedFrame: Equatable, Sendable {
         self.width = width
         self.height = height
         self.displayBounds = displayBounds
+        self.fullDisplayBounds = fullDisplayBounds ?? displayBounds
+        self.isFoveated = isFoveated
+        self.focusedAppName = focusedAppName
         self.capturedAt = capturedAt
         self.fingerprint = fingerprint
     }

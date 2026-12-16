@@ -242,14 +242,15 @@ final class HubAndBridgeTests: XCTestCase {
         url("https://example.com")
         annotate(200,150,"Search bar")
         clear()
+        overview()
         wait(250)
         ask("Please solve the CAPTCHA")
         done("Opened Safari and loaded docs")
         """
         let calls = SystemPrompts.parseCompactActions(samples)
-        XCTAssertEqual(calls.count, 15)
+        XCTAssertEqual(calls.count, 16)
         let actions = calls.compactMap { $0.toComputerAction() }
-        XCTAssertEqual(actions.count, 15)
+        XCTAssertEqual(actions.count, 16)
 
         XCTAssertEqual(actions[0], .click(x: 919, y: 79, button: "left", clicks: 1, label: ""))
         XCTAssertEqual(actions[1], .click(x: 400, y: 300, button: "right", clicks: 1, label: ""))
@@ -262,8 +263,50 @@ final class HubAndBridgeTests: XCTestCase {
         XCTAssertEqual(actions[8], .openApp(name: "Safari"))
         XCTAssertEqual(actions[9], .openURL(url: "https://example.com"))
         XCTAssertEqual(actions[11], .clearAnnotations)
-        XCTAssertEqual(actions[12], .wait(ms: 250))
-        XCTAssertEqual(actions[13], .askUser(question: "Please solve the CAPTCHA"))
-        XCTAssertEqual(actions[14], .done(summary: "Opened Safari and loaded docs"))
+        XCTAssertEqual(actions[12], .overview)
+        XCTAssertEqual(actions[13], .wait(ms: 250))
+        XCTAssertEqual(actions[14], .askUser(question: "Please solve the CAPTCHA"))
+        XCTAssertEqual(actions[15], .done(summary: "Opened Safari and loaded docs"))
+    }
+
+    func testFoveatedCoordinateRoundTripOnUltrawideDisplay() {
+        let foveaBounds = CGRect(x: 1200, y: 60, width: 1440, height: 960)
+        let pt = CoordinateMapper.normalizedToDisplayPoint(x: 500, y: 500, displayBounds: foveaBounds)
+        XCTAssertEqual(pt.x, 1920)
+        XCTAssertEqual(pt.y, 540)
+        let back = CoordinateMapper.displayPointToNormalized(point: pt, displayBounds: foveaBounds)
+        XCTAssertEqual(back.x, 500)
+        XCTAssertEqual(back.y, 500)
+
+        let topLeft = CoordinateMapper.normalizedToDisplayPoint(x: 0, y: 0, displayBounds: foveaBounds)
+        XCTAssertEqual(topLeft.x, 1200)
+        XCTAssertEqual(topLeft.y, 60)
+
+        let sized = CoordinateMapper.alignedCaptureSize(sourceWidth: 1440, sourceHeight: 960, maxWidth: 896)
+        XCTAssertEqual(sized.width, 896)
+        XCTAssertEqual(sized.height, 608)
+        XCTAssertEqual(sized.visualTokens, 532)
+    }
+
+    func testConfigDecodesLegacyJSONMissingNewFoveaKeys() throws {
+        let legacyJSON = """
+        {
+          "glitterURL": "ws://127.0.0.1:18792/ws/dive",
+          "speedMode": "turbo",
+          "maxCaptureWidth": 1024
+        }
+        """
+        let decoded = try JSONDecoder().decode(TripleLindyConfig.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.glitterURL.absoluteString, "ws://127.0.0.1:18792/ws/dive")
+        XCTAssertTrue(decoded.enableFoveatedCapture)
+        XCTAssertEqual(decoded.foveaCaptureWidth, 896)
+        XCTAssertTrue(decoded.useCompactReflexProtocol)
+    }
+
+    func testGoalLikelyTargetsDifferentAppHeuristic() {
+        XCTAssertTrue(TripleLindyEngine.goalLikelyTargetsDifferentApp(goal: "Open System Settings", frontmostApp: "Safari"))
+        XCTAssertFalse(TripleLindyEngine.goalLikelyTargetsDifferentApp(goal: "Open Safari to microcenter.com", frontmostApp: "Safari"))
+        XCTAssertFalse(TripleLindyEngine.goalLikelyTargetsDifferentApp(goal: "Open a browser to Micro Center", frontmostApp: "Safari"))
+        XCTAssertFalse(TripleLindyEngine.goalLikelyTargetsDifferentApp(goal: "Find me a DGX Spark on Micro Center", frontmostApp: "Safari"))
     }
 }

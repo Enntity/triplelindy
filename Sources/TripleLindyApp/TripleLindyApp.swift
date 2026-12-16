@@ -137,17 +137,18 @@ final class TripleLindyAppDelegate: NSObject, NSApplicationDelegate {
             voice.stopListening(commitPending: true)
             return
         }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             let perms = await MacPermissions.requestVoicePermissions()
             guard perms.mic && perms.speech else {
-                voice.setError(
+                self.voice.setError(
                     !perms.mic
                         ? "Microphone permission required in System Settings > Privacy & Security > Microphone."
                         : "Speech Recognition permission required in System Settings > Privacy & Security > Speech Recognition."
                 )
                 return
             }
-            voice.startListening(
+            self.voice.startListening(
                 onPartial: { [weak self] partial in
                     self?.engine.handlePartialSpeech(partial)
                 },

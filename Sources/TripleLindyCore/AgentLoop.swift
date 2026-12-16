@@ -55,6 +55,8 @@ public final class TripleLindyEngine: ObservableObject {
     @Published public private(set) var activeAnnotations: [ScreenAnnotation] = []
     @Published public private(set) var activeRipples: [ClickRipple] = []
     @Published public private(set) var activeDisplayBounds: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    @Published public private(set) var activeFocusBounds: CGRect? = nil
+    @Published public private(set) var activeFocusAppName: String = ""
     @Published public private(set) var streamingPreview: String = ""
     @Published public private(set) var hubActiveClients: Int = 1
     @Published public private(set) var assignedPrimaryBank: Int = 0
@@ -217,6 +219,8 @@ public final class TripleLindyEngine: ObservableObject {
         }
         defer {
             takeoverMonitor?.stop()
+            activeFocusBounds = nil
+            activeFocusAppName = ""
         }
 
         var textHistory: [[String: Any]] = []
@@ -226,6 +230,7 @@ public final class TripleLindyEngine: ObservableObject {
         var stepsExecuted = 0
         var consecutiveSameActionCount = 0
         var lastActionSignature: String = ""
+        var forceOverviewNextStep = false
         resetLiveRunLog(goal: trimmed)
 
         for step in 1...max(1, config.maxSteps) {
@@ -245,8 +250,31 @@ public final class TripleLindyEngine: ObservableObject {
                 && !(config.speedMode == .turbo && step == 1 && lastActionDesc == nil)
 
             let wantCarefulCapture = config.speedMode == .careful || consecutiveNoEffect >= 2
-            let actionCapWidth = wantCarefulCapture ? config.carefulCaptureWidth : config.maxCaptureWidth
-            let watchCapWidth = shouldRunVisionWatch ? config.watchCaptureWidth : 0
+
+            // Foveated Active-Window Capture: on wide/ultrawide displays, crop ScreenCaptureKit
+            // (`sourceRect`) around the active window so text is 3–4× sharper with fewer ViT tokens,
+            // zooming back out to full display on `overview()`, retries, or app-launch steps.
+            let foveaRegion: FoveaRegion? = {
+                guard config.enableFoveatedCapture, !forceOverviewNextStep, consecutiveNoEffect == 0 else {
+                    return nil
+                }
+                guard let candidate = capturer.activeWindowFovea(padding: 32) else { return nil }
+                if step == 1 && Self.goalLikelyTargetsDifferentApp(goal: currentGoal, frontmostApp: candidate.appName) {
+                    return nil
+                }
+                return candidate
+            }()
+            forceOverviewNextStep = false
+
+            let actionCapWidth: Int
+            let watchCapWidth: Int
+            if foveaRegion != nil {
+                actionCapWidth = wantCarefulCapture ? max(config.foveaCaptureWidth, 1024) : config.foveaCaptureWidth
+                watchCapWidth = shouldRunVisionWatch ? min(config.watchCaptureWidth, 448) : 0
+            } else {
+                actionCapWidth = wantCarefulCapture ? config.carefulCaptureWidth : config.maxCaptureWidth
+                watchCapWidth = shouldRunVisionWatch ? config.watchCaptureWidth : 0
+            }
 
             // 1. Run GPU dual-scale frame capture AND batched AX inspection CONCURRENTLY!
             let frame: CapturedFrame
@@ -254,20 +282,24 @@ public final class TripleLindyEngine: ObservableObject {
             let capTiming: CaptureMicroTiming
             let desktopCtx: DesktopContext
             do {
-                let currentBounds = activeDisplayBounds
+                let targetInspectBounds = foveaRegion?.rect ?? activeDisplayBounds
                 async let capTask = capturer.captureDualScale(
                     actionMaxWidth: actionCapWidth,
                     actionQuality: config.jpegQuality,
                     watchMaxWidth: watchCapWidth,
-                    watchQuality: config.watchJpegQuality
+                    watchQuality: config.watchJpegQuality,
+                    focusRect: foveaRegion?.rect,
+                    focusedAppName: foveaRegion?.appName ?? ""
                 )
-                async let axTask = contextProvider.inspect(displayBounds: currentBounds)
+                async let axTask = contextProvider.inspect(displayBounds: targetInspectBounds)
                 let capRes = try await capTask
                 frame = capRes.actionFrame
                 watchFrame = capRes.watchFrame
                 capTiming = capRes.timing
-                activeDisplayBounds = frame.displayBounds
-                // If display bounds changed from initial estimate, re-inspect quickly with exact bounds.
+                activeDisplayBounds = frame.fullDisplayBounds
+                activeFocusBounds = frame.isFoveated ? frame.displayBounds : nil
+                activeFocusAppName = frame.isFoveated ? frame.focusedAppName : ""
+                // If capture bounds differed from initial estimate, re-inspect quickly with exact bounds.
                 let initialCtx = await axTask
                 if initialCtx.displayBounds != frame.displayBounds {
                     desktopCtx = await contextProvider.inspect(displayBounds: frame.displayBounds)
@@ -724,17 +756,23 @@ public final class TripleLindyEngine: ObservableObject {
 
                 preActionSeq = capturer.currentFrameSequence()
                 phase = .acting(step: step, description: action.shortDescription)
-                let resultText = await performActionWithOverlay(action, displayBounds: frame.displayBounds)
+                if case .overview = action {
+                    forceOverviewNextStep = true
+                }
+                let resultText = await performActionWithOverlay(
+                    action,
+                    captureBounds: frame.displayBounds,
+                    fullDisplayBounds: frame.fullDisplayBounds
+                )
+                let viewTag = frame.isFoveated
+                    ? "FOVEA:\(frame.focusedAppName.isEmpty ? "win" : frame.focusedAppName)"
+                    : "FULL"
+                let scMs = Int((assessment?.timing.engineMs ?? 0).rounded())
+                let doneStr = assessment.map { String(format: "%.2f", $0.goalAchievedProb) } ?? "-"
+                let effStr = assessment.map { String(format: "%.2f", $0.actionEffectProb) } ?? "-"
+                let tpsStr = String(format: "%.1f", chatResp.timing.tokPerSec)
                 appendLiveRunLog(
-                    String(
-                        format: "step %d [%dx%d B%d:%@ %.1f tok/s | sc=%.0fms done=%.2f eff=%.2f] %@ -> %@",
-                        step, frame.width, frame.height, kvBank, reasoningEffort,
-                        chatResp.timing.tokPerSec,
-                        assessment?.timing.engineMs ?? 0,
-                        assessment?.goalAchievedProb ?? -1,
-                        assessment?.actionEffectProb ?? -1,
-                        action.shortDescription, resultText
-                    )
+                    "step \(step) [\(viewTag) \(frame.width)x\(frame.height) B\(kvBank):\(reasoningEffort) \(tpsStr) tok/s | sc=\(scMs)ms done=\(doneStr) eff=\(effStr)] \(action.shortDescription) -> \(resultText)"
                 )
                 stepsExecuted += 1
                 lastActionDesc = action.shortDescription
@@ -845,6 +883,8 @@ public final class TripleLindyEngine: ObservableObject {
         activeTask?.cancel()
         activeTask = nil
         takeoverMonitor?.stop()
+        activeFocusBounds = nil
+        activeFocusAppName = ""
         phase = .pausedByUser(reason: reason)
         let b = backend
         Task.detached {
@@ -857,6 +897,8 @@ public final class TripleLindyEngine: ObservableObject {
         activeTask?.cancel()
         activeTask = nil
         takeoverMonitor?.stop()
+        activeFocusBounds = nil
+        activeFocusAppName = ""
         pendingUserRedirect = nil
         streamingPreview = ""
         phase = .idle
@@ -997,15 +1039,31 @@ public final class TripleLindyEngine: ObservableObject {
 
     private func performActionWithOverlay(
         _ action: ComputerAction,
-        displayBounds: CGRect
+        captureBounds: CGRect,
+        fullDisplayBounds: CGRect
     ) async -> String {
         switch action {
         case let .annotate(x, y, width, height, label, style):
-            let ann = ScreenAnnotation(
+            // Project foveated coordinates back to full-display normalized [0..1000] so annotations
+            // stay anchored on screen even after zooming out.
+            let displayRect = CoordinateMapper.normalizedCenterRectToDisplayRect(
                 x: Double(x),
                 y: Double(y),
                 width: Double(width),
                 height: Double(height),
+                displayBounds: captureBounds
+            )
+            let centerNorm = CoordinateMapper.displayPointToNormalized(
+                point: CGPoint(x: displayRect.midX, y: displayRect.midY),
+                displayBounds: fullDisplayBounds
+            )
+            let normW = fullDisplayBounds.width > 0 ? (displayRect.width / fullDisplayBounds.width) * 1000.0 : Double(width)
+            let normH = fullDisplayBounds.height > 0 ? (displayRect.height / fullDisplayBounds.height) * 1000.0 : Double(height)
+            let ann = ScreenAnnotation(
+                x: Double(centerNorm.x),
+                y: Double(centerNorm.y),
+                width: normW,
+                height: normH,
                 label: label,
                 style: style
             )
@@ -1016,28 +1074,46 @@ public final class TripleLindyEngine: ObservableObject {
             activeAnnotations.removeAll()
             return "Cleared all screen annotations"
 
+        case .overview:
+            return "Zoomed out to full display for next frame"
+
         case let .speak(text):
             if config.speakFeedback { onSpeak?(text) }
             return "Spoke status: \(text)"
 
         case let .click(x, y, _, _, label):
             let pt = CoordinateMapper.normalizedToDisplayPoint(
-                x: Double(x), y: Double(y), displayBounds: displayBounds
+                x: Double(x), y: Double(y), displayBounds: captureBounds
             )
             emitClickRipple(at: pt, label: label)
             do {
-                return try await actuator.execute(action: action, displayBounds: displayBounds, dryRun: config.dryRun)
+                return try await actuator.execute(action: action, displayBounds: captureBounds, dryRun: config.dryRun)
             } catch {
                 return "Error executing click: \(error.localizedDescription)"
             }
 
         default:
             do {
-                return try await actuator.execute(action: action, displayBounds: displayBounds, dryRun: config.dryRun)
+                return try await actuator.execute(action: action, displayBounds: captureBounds, dryRun: config.dryRun)
             } catch {
                 return "Error executing \(action.shortDescription): \(error.localizedDescription)"
             }
         }
+    }
+
+    public nonisolated static func goalLikelyTargetsDifferentApp(goal: String, frontmostApp: String) -> Bool {
+        let g = goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let app = frontmostApp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !app.isEmpty else { return false }
+        let launchPrefixes = ["open ", "launch ", "switch to ", "start "]
+        guard launchPrefixes.contains(where: { g.hasPrefix($0) }) else { return false }
+        if g.contains(app) { return false }
+        // If user says "open a browser" and a browser is already frontmost, keep fovea active.
+        let browsers = ["safari", "chrome", "google chrome", "arc", "firefox", "brave", "edge"]
+        if g.contains("browser") && browsers.contains(where: { app.contains($0) }) {
+            return false
+        }
+        return true
     }
 
     private func emitClickRipple(at point: CGPoint, label: String) {
