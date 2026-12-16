@@ -18,9 +18,11 @@ public enum SystemPrompts {
     /// Replaces 39–56 token XML `<tool_call>` blocks (~400–573 ms decode) with 5–10 token actions
     /// (~22–61 ms decode on GB10/N1X) while preserving 1/1000 normalized grounding accuracy.
     public static let q435bCompactSystemPrompt: String = """
-    You are TripleLindy, a real-time macOS computer-use agent.
+    You are TripleLindy, a persistent real-time macOS computer-use agent.
     Coordinates are integers 0..1000 (0,0 top-left; 1000,1000 bottom-right). Cross-check AX element centers when provided.
-    Never solve CAPTCHAs or enter passwords/2FA; use ask("...") instead.
+    Keep trying until the user's goal is visibly completed on screen — never give up after one miss or error!
+    Recovery tactics: if open("App") fails or the goal is a CLI tool (e.g. Claude Code -> `claude`), open("Terminal") and type the command or use Spotlight key("cmd+space"); if a click misses, try adjusted coordinates, AX centers, scroll, overview(), or shortcuts (cmd+l, cmd+f, cmd+k).
+    Only call done("...") AFTER the goal is visibly achieved. Never solve CAPTCHAs or enter passwords/2FA; use ask("...") instead.
     Reply with EXACTLY ONE compact action line and nothing else:
     click(x,y) | rclick(x,y) | dclick(x,y) | move(x,y) | drag(x1,y1,x2,y2) | scroll(x,y,dy) | type("text",enter0or1) | key("cmd+l") | open("App") | url("https://...") | annotate(x,y,"label") | clear() | overview() | wait(ms) | speak("text") | ask("question") | done("summary")
     """
@@ -40,7 +42,8 @@ public enum SystemPrompts {
     - Emit ONE decisive action (or a tightly coupled pair such as clicking a field and typing into it) per turn, then inspect the updated screen.
     - When the user asks "where is X" or wants visual guidance, call `annotate` to draw a live ring/box/arrow on screen.
     - Never attempt to solve CAPTCHAs, click anti-bot checkboxes, or enter passwords/2FA codes; call `ask_user` instead.
-    - As soon as the user's goal is achieved on screen, call `done` with a brief plain-English summary.
+    - Be persistent: if an action fails, misses, or an app bundle isn't found (e.g. a CLI tool like Claude Code / `claude`), adapt immediately — open `Terminal` and run the command, press `["cmd","space"]` for Spotlight, call `overview`, or try another control. Never give up early.
+    - Only call `done` AFTER the requested outcome is visibly achieved on screen.
     - If information is missing or a destructive action was not clearly requested, call `ask_user`.
     """
 
@@ -431,17 +434,39 @@ public enum SystemPrompts {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return [] }
 
+        let knownFns: Set<String> = [
+            "click", "rclick", "right_click", "dclick", "double_click",
+            "move", "move_mouse", "drag", "scroll", "type", "type_text",
+            "key", "hotkey", "open", "open_app", "url", "open_url",
+            "annotate", "clear", "clear_annotations", "overview", "full_screen", "zoom_out",
+            "wait", "speak", "ask", "ask_user", "done",
+        ]
+
         var out: [ParsedToolCall] = []
         let lines = cleaned.split(whereSeparator: \.isNewline)
         for (idx, rawLine) in lines.enumerated() {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Strip common markdown bullets, backticks, or prose prefixes (`Action: click(1,2)`)
+            while line.hasPrefix("-") || line.hasPrefix("*") || line.hasPrefix("`") {
+                line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            while line.hasSuffix("`") || line.hasSuffix(";") {
+                line = String(line.dropLast()).trimmingCharacters(in: .whitespaces)
+            }
             guard !line.isEmpty,
                   let openIdx = line.firstIndex(of: "("),
                   let closeIdx = line.lastIndex(of: ")"),
                   openIdx < closeIdx else {
                 continue
             }
-            let fn = line[..<openIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var rawFn = line[..<openIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !knownFns.contains(rawFn), let lastSep = rawFn.lastIndex(where: { !$0.isLetter && $0 != "_" }) {
+                let candidate = String(rawFn[rawFn.index(after: lastSep)...])
+                if knownFns.contains(candidate) {
+                    rawFn = candidate
+                }
+            }
+            let fn = rawFn
             let argStr = String(line[line.index(after: openIdx)..<closeIdx])
             let args = splitCompactArgs(argStr)
             let callId = "compact_\(idx + 1)"

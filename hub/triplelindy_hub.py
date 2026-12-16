@@ -874,7 +874,8 @@ class TripleLindyHub:
         t_step0 = time.perf_counter()
         watch_cfg = msg.get("watch")
         chat_cfg = msg.get("chat") or {}
-        goal_done_threshold = float(msg.get("goal_done_threshold", 0.86))
+        goal_done_threshold = float(msg.get("goal_done_threshold", 0.94))
+        allow_done_short_circuit = bool(msg.get("allow_done_short_circuit", True))
         step_number = int(msg.get("step", 1))
         speed_mode = str(msg.get("speed_mode", "turbo"))
         consecutive_no_effect = int(msg.get("consecutive_no_effect", 0))
@@ -929,7 +930,12 @@ class TripleLindyHub:
                             {"type": "step_short_circuit", "req_id": req_id, "reason": blocker, "queue_ms": round(queue_ms, 2)},
                         )
                         return
-                    if step_number > 1 and (goal_p >= goal_done_threshold or (route == "done" and goal_p >= 0.72)):
+                    if (
+                        allow_done_short_circuit
+                        and step_number > 1
+                        and goal_p >= goal_done_threshold
+                        and route == "done"
+                    ):
                         total_ms = (time.perf_counter() - t_step0) * 1000.0
                         self.arbiter.record_step(total_ms, 0.0, sc_ms)
                         await ws_send_json(
@@ -962,13 +968,18 @@ class TripleLindyHub:
             if q4_data_url:
                 raw_msgs = self._inject_frame_into_messages(raw_msgs, q4_data_url)
 
+            req_max_tokens = int(chat_cfg.get("max_tokens", 96 if not chat_cfg.get("tools") else (192 if effort == "off" else 512)))
+            # When escalating to reasoning_effort="low" (Bank 1), Q435B emits thinking tokens before
+            # the action line — always guarantee >= 512 tokens so thinking never truncates the action!
+            effective_max_tokens = max(req_max_tokens, 512) if effort != "off" else max(req_max_tokens, 96)
+
             chat_body: dict[str, Any] = {
                 "model": chat_cfg.get("model", "qwen4-35b-a3b"),
                 "messages": raw_msgs,
                 "reasoning_effort": effort,
                 "skip_thinking": effort == "off",
                 "kv_bank": kv_bank,
-                "max_tokens": int(chat_cfg.get("max_tokens", 48 if not chat_cfg.get("tools") else (192 if effort == "off" else 512))),
+                "max_tokens": effective_max_tokens,
                 "temperature": float(chat_cfg.get("temperature", 0.1)),
                 "stream": True,
                 "priority": "foreground",

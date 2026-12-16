@@ -110,9 +110,9 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         foveaCaptureWidth: Int = 896,
         speakFeedback: Bool = false,
         confirmThreshold: Double = 0.55,
-        goalDoneThreshold: Double = 0.86,
+        goalDoneThreshold: Double = 0.94,
         customSafetyPolicy: String = "",
-        takeoverMouseThresholdPx: Double = 42.0,
+        takeoverMouseThresholdPx: Double = 180.0,
         clientId: String = Host.current().localizedName ?? "mac-client"
     ) {
         self.glitterURL = glitterURL

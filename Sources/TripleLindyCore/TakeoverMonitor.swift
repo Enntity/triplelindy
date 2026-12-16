@@ -19,16 +19,19 @@ public final class TakeoverMonitor: @unchecked Sendable {
         var tapThread: ThreadBox?
         var tapRunLoop: CFRunLoop?
         var anchorPoint: CGPoint?
+        var graceUntil: Date = .distantPast
         var onTakeover: (@Sendable (String) -> Void)?
         var active = false
     }
 
     private let thresholdSq: Double
+    private let startupGraceSeconds: TimeInterval
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    public init(thresholdPx: Double = 42.0) {
-        let clamped = max(12.0, thresholdPx)
+    public init(thresholdPx: Double = 180.0, startupGraceSeconds: TimeInterval = 0.70) {
+        let clamped = max(24.0, thresholdPx)
         self.thresholdSq = clamped * clamped
+        self.startupGraceSeconds = max(0.0, startupGraceSeconds)
     }
 
     deinit {
@@ -38,9 +41,11 @@ public final class TakeoverMonitor: @unchecked Sendable {
     public func start(onTakeover: @escaping @Sendable (String) -> Void) {
         stop()
         let curLoc = CGEvent(source: nil)?.location
+        let grace = Date().addingTimeInterval(startupGraceSeconds)
         state.withLock { s in
             s.onTakeover = onTakeover
             s.anchorPoint = curLoc
+            s.graceUntil = grace
             s.active = true
         }
 
@@ -143,6 +148,20 @@ public final class TakeoverMonitor: @unchecked Sendable {
             if CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == CGKeyCode(kVK_Escape) {
                 trigger("Escape key pressed")
             }
+            return
+        }
+
+        // Ignore mouse release / micro-bumps during the brief grace window right after the user
+        // clicks Submit or speaks, and keep re-anchoring so intentional grabs afterward still trigger.
+        let now = Date()
+        let inGrace = state.withLock { s -> Bool in
+            if now < s.graceUntil {
+                s.anchorPoint = event.location
+                return true
+            }
+            return false
+        }
+        if inGrace {
             return
         }
 

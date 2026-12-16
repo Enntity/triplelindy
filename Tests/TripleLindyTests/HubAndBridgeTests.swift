@@ -309,4 +309,78 @@ final class HubAndBridgeTests: XCTestCase {
         XCTAssertFalse(TripleLindyEngine.goalLikelyTargetsDifferentApp(goal: "Open a browser to Micro Center", frontmostApp: "Safari"))
         XCTAssertFalse(TripleLindyEngine.goalLikelyTargetsDifferentApp(goal: "Find me a DGX Spark on Micro Center", frontmostApp: "Safari"))
     }
+
+    func testCompactParserHandlesMarkdownBulletsAndProsePrefixes() {
+        let noisy = """
+        - `click(450,320)`
+        Action: open("Terminal")
+        Next step: type("claude",1);
+        """
+        let actions = SystemPrompts.parseCompactActions(noisy).compactMap { $0.toComputerAction() }
+        XCTAssertEqual(actions.count, 3)
+        XCTAssertEqual(actions[0], .click(x: 450, y: 320, button: "left", clicks: 1, label: ""))
+        XCTAssertEqual(actions[1], .openApp(name: "Terminal"))
+        XCTAssertEqual(actions[2], .typeText(text: "claude", pressEnter: true))
+    }
+
+    @MainActor
+    func testAgentLoopRetriesEmptyResponseAndRejectsPrematureDoneInsteadOfGivingUp() async {
+        final class RetryBackend: GlitterBackend, @unchecked Sendable {
+            var responses: [Q435bChatResponse] = [
+                // Step 1: empty truncated output (must NOT exit as completed!)
+                Q435bChatResponse(content: "", finishReason: "length"),
+                // Step 2: premature done before taking any action (must NOT give up!)
+                Q435bChatResponse(content: #"done("I couldn't find it")"#),
+                // Step 3: actual concrete recovery action
+                Q435bChatResponse(content: #"open("Terminal")"#),
+                // Step 4: genuine completion after taking action
+                Q435bChatResponse(content: #"done("Opened Terminal")"#),
+            ]
+            var calls = 0
+            func checkHealth() async throws -> GlitterCapabilities { GlitterCapabilities(llm: true, scorer: false) }
+            func warmQ435b(messages: [[String: Any]], tools: [[String: Any]], reasoningEffort: String, kvBank: Int) async throws -> Q435bTiming { Q435bTiming() }
+            func chatQ435b(messages: [[String: Any]], tools: [[String: Any]], reasoningEffort: String, kvBank: Int, maxTokens: Int, toolChoice: String, stream: Bool, onEvent: (@Sendable (Q435bStreamEvent) -> Void)?) async throws -> Q435bChatResponse {
+                calls += 1
+                return responses.isEmpty ? Q435bChatResponse(content: #"done("Fallback")"#) : responses.removeFirst()
+            }
+            func interruptQ435b() async {}
+            func scoreSystemOne(state: String, knowledge: String?, images: [String], remember: Bool, priority: String?, questions: [String: Any]) async throws -> SystemOneResponse {
+                SystemOneResponse(model: "sparkscore-d3", answers: [:], timing: SparkScoreTiming())
+            }
+            func transcribeAudio(wavData: Data) async throws -> String { "" }
+            func synthesizeSpeech(text: String) async throws -> Data { Data() }
+        }
+        struct Cap: ScreenCapturer {
+            func captureActiveDisplay(maxWidth: Int, jpegQuality: Double) async throws -> CapturedFrame {
+                CapturedFrame(jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]), width: maxWidth, height: 640, displayBounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
+            }
+        }
+        struct Ctx: DesktopContextProvider {
+            func inspect(displayBounds: CGRect) async -> DesktopContext {
+                DesktopContext(frontmostApp: "Safari", displayBounds: displayBounds)
+            }
+        }
+        final class Act: DesktopActuator, @unchecked Sendable {
+            var ran: [ComputerAction] = []
+            func execute(action: ComputerAction, displayBounds: CGRect, dryRun: Bool) async throws -> String {
+                ran.append(action)
+                return "Opened Terminal"
+            }
+        }
+
+        let backend = RetryBackend()
+        let act = Act()
+        let engine = TripleLindyEngine(
+            config: TripleLindyConfig(speedMode: .turbo, maxSteps: 8, enableSafetyGate: false, enableVisionWatch: false, enableContinuousCapture: false),
+            backend: backend,
+            capturer: Cap(),
+            contextProvider: Ctx(),
+            actuator: act,
+            enableTakeoverMonitor: false
+        )
+        let outcome = await engine.runGoalAndWait("Open Claude code")
+        XCTAssertEqual(backend.calls, 4, "Should retry empty response + reject premature done + execute Terminal + finish")
+        XCTAssertEqual(act.ran, [.openApp(name: "Terminal")])
+        XCTAssertEqual(outcome.finalPhase, .completed(summary: "Opened Terminal"))
+    }
 }

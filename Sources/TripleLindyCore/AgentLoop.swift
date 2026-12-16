@@ -225,8 +225,12 @@ public final class TripleLindyEngine: ObservableObject {
 
         var textHistory: [[String: Any]] = []
         var lastActionDesc: String? = nil
+        var lastActionSucceeded = false
+        var lastActionWasObservational = false
         var consecutiveNoEffect = 0
         var consecutiveLoadingWaits = 0
+        var consecutiveUnparsed = 0
+        var prematureDoneNudges = 0
         var stepsExecuted = 0
         var consecutiveSameActionCount = 0
         var lastActionSignature: String = ""
@@ -238,6 +242,7 @@ public final class TripleLindyEngine: ObservableObject {
                 if case .pausedByUser = phase {} else {
                     phase = .pausedByUser(reason: "Cancelled")
                 }
+                appendLiveRunLog("EXIT step \(step) cancelled (\(phase.statusLabel))")
                 return makeOutcome(steps: stepsExecuted)
             }
 
@@ -307,6 +312,7 @@ public final class TripleLindyEngine: ObservableObject {
                     desktopCtx = initialCtx
                 }
             } catch {
+                appendLiveRunLog("EXIT step \(step) capture-error: \(error.localizedDescription)")
                 phase = .failed(message: error.localizedDescription)
                 return makeOutcome(steps: stepsExecuted)
             }
@@ -324,6 +330,7 @@ public final class TripleLindyEngine: ObservableObject {
 
             // 2+3. Execute via Coalesced Single-RTT Binary Hub OR Direct Glitter HTTP/SSE!
             let useCompactProtocol = config.useCompactReflexProtocol && config.speedMode != .careful && !wantCarefulCapture
+            let allowDoneShortCircuit = lastActionSucceeded && stepsExecuted >= 1 && !lastActionWasObservational
             if let hub = backend as? any FastHubBackend {
                 do {
                     frameUploadCounter &+= 1
@@ -355,10 +362,11 @@ public final class TripleLindyEngine: ObservableObject {
                         speedMode: config.speedMode,
                         consecutiveNoEffect: consecutiveNoEffect,
                         goalDoneThreshold: config.goalDoneThreshold,
+                        allowDoneShortCircuit: allowDoneShortCircuit,
                         watchPayload: watchPayload,
                         chatMessagesWithPlaceholder: messagesWithPlaceholder,
                         tools: useCompactProtocol ? [] : SystemPrompts.q435bTools,
-                        maxTokens: useCompactProtocol ? 48 : (config.speedMode == .careful ? 512 : 192),
+                        maxTokens: useCompactProtocol ? 96 : 512,
                         onEvent: { [weak self] ev in
                             Task { @MainActor [weak self] in
                                 guard let self else { return }
@@ -381,15 +389,16 @@ public final class TripleLindyEngine: ObservableObject {
                         lastSparkScoreTiming = wr.timing
                         if step > 1 && parsed.actionEffectProb < 0.35 {
                             consecutiveNoEffect += 1
-                        } else {
+                        } else if lastActionSucceeded {
                             consecutiveNoEffect = 0
                         }
                     }
 
                     if let scReason = stepRes.shortCircuitReason {
                         if scReason == "goal_achieved" {
-                            let pct = Int(((assessment?.goalAchievedProb ?? 0.9) * 100).rounded())
+                            let pct = Int(((assessment?.goalAchievedProb ?? 0.94) * 100).rounded())
                             let summary = "Goal verified complete on screen (SparkScore \(pct)%)."
+                            appendLiveRunLog("EXIT step \(step) shortCircuit(goal_achieved \(pct)%)")
                             trace.append(StepTraceEntry(
                                 step: step,
                                 actionDescription: "Verified complete by SparkScore",
@@ -404,6 +413,7 @@ public final class TripleLindyEngine: ObservableObject {
                             let msg = scReason == "captcha_or_bot_check"
                                 ? "CAPTCHA or human verification detected. Complete it directly, then resume TripleLindy."
                                 : "Authentication or password prompt detected. Sign in directly, then resume TripleLindy."
+                            appendLiveRunLog("EXIT step \(step) shortCircuit(\(scReason))")
                             trace.append(StepTraceEntry(
                                 step: step,
                                 actionDescription: "Paused (\(scReason))",
@@ -419,18 +429,22 @@ public final class TripleLindyEngine: ObservableObject {
                     kvBank = stepRes.assignedKvBank
                     reasoningEffort = stepRes.assignedEffort
                     guard let resp = stepRes.chatResponse else {
+                        appendLiveRunLog("EXIT step \(step) hub-empty-response")
                         phase = .failed(message: "Hub returned empty chat response")
                         return makeOutcome(steps: stepsExecuted)
                     }
                     chatResp = resp
                 } catch GlitterError.cancelled {
                     if case .pausedByUser = phase {} else { phase = .pausedByUser(reason: "Interrupted") }
+                    appendLiveRunLog("EXIT step \(step) cancelled(\(phase.statusLabel))")
                     return makeOutcome(steps: stepsExecuted)
                 } catch {
                     if Task.isCancelled {
                         if case .pausedByUser = phase {} else { phase = .pausedByUser(reason: "Interrupted") }
+                        appendLiveRunLog("EXIT step \(step) cancelled(\(phase.statusLabel))")
                         return makeOutcome(steps: stepsExecuted)
                     }
+                    appendLiveRunLog("EXIT step \(step) hub-error: \(error.localizedDescription)")
                     phase = .failed(message: error.localizedDescription)
                     return makeOutcome(steps: stepsExecuted)
                 }
@@ -474,9 +488,9 @@ public final class TripleLindyEngine: ObservableObject {
                             return makeOutcome(steps: stepsExecuted)
                         }
 
-                        if step > 1 && (parsed.goalAchievedProb >= config.goalDoneThreshold
-                            || (parsed.route == "done" && parsed.goalAchievedProb >= 0.72)) {
+                        if allowDoneShortCircuit && step > 1 && parsed.goalAchievedProb >= config.goalDoneThreshold && parsed.route == "done" {
                             let summary = "Goal verified complete on screen (SparkScore \(Int((parsed.goalAchievedProb * 100).rounded()))%)."
+                            appendLiveRunLog("EXIT step \(step) direct-shortCircuit(goal_achieved)")
                             trace.append(StepTraceEntry(
                                 step: step,
                                 actionDescription: "Verified complete by SparkScore",
@@ -504,7 +518,7 @@ public final class TripleLindyEngine: ObservableObject {
 
                         if step > 1 && parsed.actionEffectProb < 0.35 {
                             consecutiveNoEffect += 1
-                        } else {
+                        } else if lastActionSucceeded {
                             consecutiveNoEffect = 0
                         }
                     } catch GlitterError.gpuBusy {
@@ -549,7 +563,7 @@ public final class TripleLindyEngine: ObservableObject {
                         tools: useCompactHere ? [] : SystemPrompts.q435bTools,
                         reasoningEffort: reasoningEffort,
                         kvBank: kvBank,
-                        maxTokens: useCompactHere ? 48 : (kvBank == 0 ? 192 : 512),
+                        maxTokens: useCompactHere ? 96 : 512,
                         toolChoice: "auto",
                         stream: true,
                         onEvent: { [weak self] ev in
@@ -591,7 +605,34 @@ public final class TripleLindyEngine: ObservableObject {
 
             if effectiveToolCalls.isEmpty {
                 let text = chatResp.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                let summary = text.isEmpty ? "Completed." : text
+                let rawPreview = String(text.prefix(140)).replacingOccurrences(of: "\n", with: " ")
+                consecutiveUnparsed += 1
+                consecutiveNoEffect += 2
+                forceOverviewNextStep = true
+                appendLiveRunLog(
+                    "step \(step) [UNPARSED #\(consecutiveUnparsed) B\(kvBank):\(reasoningEffort) finish=\(chatResp.finishReason)] raw=\"\(rawPreview)\""
+                )
+                if consecutiveUnparsed < 3 && step < config.maxSteps {
+                    if !text.isEmpty {
+                        textHistory.append(["role": "assistant", "content": text])
+                    }
+                    textHistory.append([
+                        "role": "user",
+                        "content": "No valid action was parsed from your previous response. Do not stop yet — reply with ONE concrete action (e.g. open(\"App\"), open(\"Terminal\"), key(\"cmd+space\"), click(x,y), type(\"text\",1), overview(), or done(\"summary\") only after the goal is visually complete).",
+                    ])
+                    trace.append(StepTraceEntry(
+                        step: step,
+                        bankUsed: kvBank,
+                        effortUsed: reasoningEffort,
+                        actionDescription: "Retrying unparsed response…",
+                        q435bTiming: chatResp.timing,
+                        sparkScoreTiming: assessment?.timing,
+                        note: rawPreview.isEmpty ? "(empty response — escalating to Bank 1)" : rawPreview
+                    ))
+                    continue
+                }
+                let summary = text.isEmpty ? "Stopped after repeated empty responses from model." : text
+                appendLiveRunLog("EXIT step \(step) unparsed-limit: \(summary)")
                 trace.append(StepTraceEntry(
                     step: step,
                     bankUsed: kvBank,
@@ -602,10 +643,10 @@ public final class TripleLindyEngine: ObservableObject {
                     goalProb: assessment?.goalAchievedProb,
                     note: summary
                 ))
-                phase = .completed(summary: summary)
-                if config.speakFeedback { onSpeak?(summary) }
+                phase = .failed(message: summary)
                 return makeOutcome(steps: stepsExecuted)
             }
+            consecutiveUnparsed = 0
 
             if usedCompactText {
                 textHistory.append([
@@ -651,6 +692,37 @@ public final class TripleLindyEngine: ObservableObject {
                 }
 
                 if case let .done(summary) = action {
+                    // Persistence guard: never give up on step 1 with zero actions taken or immediately
+                    // after a failed action — nudge Q435B onto Bank 1 full-display to actually try!
+                    let suspiciousPrematureDone = (stepsExecuted == 0 || !lastActionSucceeded)
+                        && prematureDoneNudges < 2
+                        && step < config.maxSteps
+                    if suspiciousPrematureDone {
+                        prematureDoneNudges += 1
+                        consecutiveNoEffect += 2
+                        forceOverviewNextStep = true
+                        let nudge = stepsExecuted == 0
+                            ? "You called done(\"\(summary)\") before taking any action. Keep trying — inspect the full screen and take concrete steps (open(\"App\"), open(\"Terminal\") for CLI tools like claude, key(\"cmd+space\") for Spotlight, click, or type). Only call done() once the goal is truly visible on screen."
+                            : "The previous action failed, so the task is not finished yet. Adapt and try a different approach (Spotlight key(\"cmd+space\"), open(\"Terminal\"), overview(), or adjusted coordinates) instead of calling done()."
+                        appendLiveRunLog("step \(step) [PERSIST-GUARD #\(prematureDoneNudges) B\(kvBank):\(reasoningEffort)] rejected premature done(\"\(summary)\")")
+                        if usedCompactText {
+                            textHistory.append(["role": "user", "content": nudge])
+                        } else {
+                            textHistory.append(["role": "tool", "tool_call_id": tc.id, "content": nudge])
+                        }
+                        trace.append(StepTraceEntry(
+                            step: step,
+                            bankUsed: kvBank,
+                            effortUsed: reasoningEffort,
+                            actionDescription: "Retrying (didn't give up)",
+                            q435bTiming: chatResp.timing,
+                            sparkScoreTiming: assessment?.timing,
+                            note: nudge
+                        ))
+                        continue
+                    }
+
+                    appendLiveRunLog("EXIT step \(step) done: \(summary)")
                     trace.append(StepTraceEntry(
                         step: step,
                         bankUsed: kvBank,
@@ -667,6 +739,7 @@ public final class TripleLindyEngine: ObservableObject {
                 }
 
                 if case let .askUser(question) = action {
+                    appendLiveRunLog("EXIT step \(step) askUser: \(question)")
                     trace.append(StepTraceEntry(
                         step: step,
                         bankUsed: kvBank,
@@ -776,7 +849,14 @@ public final class TripleLindyEngine: ObservableObject {
                 )
                 stepsExecuted += 1
                 lastActionDesc = action.shortDescription
-                if !action.isPurelyObservationalOrControl {
+                let actionErrored = resultText.hasPrefix("Error")
+                lastActionSucceeded = !actionErrored
+                lastActionWasObservational = action.isPurelyObservationalOrControl
+                if actionErrored {
+                    consecutiveNoEffect += 1
+                    forceOverviewNextStep = true
+                }
+                if !action.isPurelyObservationalOrControl && !actionErrored {
                     performedDesktopMutation = true
                 }
                 takeoverMonitor?.resetMouseAnchor()
@@ -885,6 +965,7 @@ public final class TripleLindyEngine: ObservableObject {
         takeoverMonitor?.stop()
         activeFocusBounds = nil
         activeFocusAppName = ""
+        appendLiveRunLog("EXIT pausedByUser(\(reason))")
         phase = .pausedByUser(reason: reason)
         let b = backend
         Task.detached {
@@ -1143,14 +1224,27 @@ public final class TripleLindyEngine: ObservableObject {
         return dir.appendingPathComponent("last-run.log")
     }
 
+    private static var rollingRunLogURL: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/TripleLindy", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("runs.log")
+    }
+
     private func resetLiveRunLog(goal: String) {
         let header = "=== TripleLindy run (\(ISO8601DateFormatter().string(from: Date()))) ===\nGoal: \(goal)\n"
         try? header.data(using: .utf8)?.write(to: Self.liveRunLogURL, options: .atomic)
+        appendLineToFile(header, url: Self.rollingRunLogURL)
     }
 
     private func appendLiveRunLog(_ line: String) {
-        guard let data = (line + "\n").data(using: .utf8) else { return }
-        let url = Self.liveRunLogURL
+        let payload = line + "\n"
+        appendLineToFile(payload, url: Self.liveRunLogURL)
+        appendLineToFile(payload, url: Self.rollingRunLogURL)
+    }
+
+    private func appendLineToFile(_ text: String, url: URL) {
+        guard let data = text.data(using: .utf8) else { return }
         if let fh = try? FileHandle(forWritingTo: url) {
             _ = try? fh.seekToEnd()
             try? fh.write(contentsOf: data)

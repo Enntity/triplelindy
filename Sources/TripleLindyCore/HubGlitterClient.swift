@@ -56,6 +56,45 @@ public protocol FastHubBackend: GlitterBackend {
         maxTokens: Int,
         onEvent: (@Sendable (Q435bStreamEvent) -> Void)?
     ) async throws -> CoalescedStepResult
+    func executeCoalescedStep(
+        stepNumber: Int,
+        speedMode: DiveSpeedMode,
+        consecutiveNoEffect: Int,
+        goalDoneThreshold: Double,
+        allowDoneShortCircuit: Bool,
+        watchPayload: (state: String, questions: [String: Any])?,
+        chatMessagesWithPlaceholder: [[String: Any]],
+        tools: [[String: Any]],
+        maxTokens: Int,
+        onEvent: (@Sendable (Q435bStreamEvent) -> Void)?
+    ) async throws -> CoalescedStepResult
+}
+
+public extension FastHubBackend {
+    func executeCoalescedStep(
+        stepNumber: Int,
+        speedMode: DiveSpeedMode,
+        consecutiveNoEffect: Int,
+        goalDoneThreshold: Double,
+        allowDoneShortCircuit: Bool,
+        watchPayload: (state: String, questions: [String: Any])?,
+        chatMessagesWithPlaceholder: [[String: Any]],
+        tools: [[String: Any]],
+        maxTokens: Int,
+        onEvent: (@Sendable (Q435bStreamEvent) -> Void)?
+    ) async throws -> CoalescedStepResult {
+        try await executeCoalescedStep(
+            stepNumber: stepNumber,
+            speedMode: speedMode,
+            consecutiveNoEffect: consecutiveNoEffect,
+            goalDoneThreshold: goalDoneThreshold,
+            watchPayload: watchPayload,
+            chatMessagesWithPlaceholder: chatMessagesWithPlaceholder,
+            tools: tools,
+            maxTokens: maxTokens,
+            onEvent: onEvent
+        )
+    }
 }
 
 /// Persistent binary WebSocket client speaking `triplelindy-hub`'s zero-base64, single-RTT
@@ -323,6 +362,32 @@ public final class HubGlitterClient: FastHubBackend, @unchecked Sendable {
         maxTokens: Int,
         onEvent: (@Sendable (Q435bStreamEvent) -> Void)?
     ) async throws -> CoalescedStepResult {
+        try await executeCoalescedStep(
+            stepNumber: stepNumber,
+            speedMode: speedMode,
+            consecutiveNoEffect: consecutiveNoEffect,
+            goalDoneThreshold: goalDoneThreshold,
+            allowDoneShortCircuit: true,
+            watchPayload: watchPayload,
+            chatMessagesWithPlaceholder: chatMessagesWithPlaceholder,
+            tools: tools,
+            maxTokens: maxTokens,
+            onEvent: onEvent
+        )
+    }
+
+    public func executeCoalescedStep(
+        stepNumber: Int,
+        speedMode: DiveSpeedMode,
+        consecutiveNoEffect: Int,
+        goalDoneThreshold: Double,
+        allowDoneShortCircuit: Bool,
+        watchPayload: (state: String, questions: [String: Any])?,
+        chatMessagesWithPlaceholder: [[String: Any]],
+        tools: [[String: Any]],
+        maxTokens: Int,
+        onEvent: (@Sendable (Q435bStreamEvent) -> Void)?
+    ) async throws -> CoalescedStepResult {
         let task = try await ensureConnected()
         let reqId = UUID().uuidString
 
@@ -343,6 +408,7 @@ public final class HubGlitterClient: FastHubBackend, @unchecked Sendable {
             "speed_mode": speedMode.rawValue,
             "consecutive_no_effect": consecutiveNoEffect,
             "goal_done_threshold": goalDoneThreshold,
+            "allow_done_short_circuit": allowDoneShortCircuit,
             "chat": chatObj,
         ]
         if let watchPayload {

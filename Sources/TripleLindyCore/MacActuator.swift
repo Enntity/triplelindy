@@ -31,7 +31,7 @@ public enum ActuatorError: Error, LocalizedError, Sendable {
         case let .invalidURL(u):
             return "Invalid URL: \(u)"
         case let .appNotFound(name):
-            return "Could not launch macOS application: \(name)"
+            return "No macOS app bundle named \"\(name)\" found. If it is a CLI tool (like claude), call open(\"Terminal\") and run it, or press key(\"cmd+space\") for Spotlight."
         case .eventCreationFailed:
             return "Failed to create macOS CGEvent."
         }
@@ -363,13 +363,36 @@ public final class MacActuator: DesktopActuator, @unchecked Sendable {
             "/System/Applications/Utilities",
             (NSHomeDirectory() as NSString).appendingPathComponent("Applications"),
         ]
+        let aliases: [String: String] = [
+            "chrome": "Google Chrome",
+            "vs code": "Visual Studio Code",
+            "vscode": "Visual Studio Code",
+            "settings": "System Settings",
+            "iterm": "iTerm",
+            "iterm2": "iTerm",
+        ]
+        let resolvedName = aliases[key] ?? trimmed
+        let resolvedKey = resolvedName.lowercased()
         var appURL: URL?
-        let fileName = trimmed.hasSuffix(".app") ? trimmed : "\(trimmed).app"
+        let fileName = resolvedName.hasSuffix(".app") ? resolvedName : "\(resolvedName).app"
         for dir in searchDirs {
             let candidate = URL(fileURLWithPath: dir).appendingPathComponent(fileName)
             if FileManager.default.fileExists(atPath: candidate.path) {
                 appURL = candidate
                 break
+            }
+        }
+        // Case-insensitive exact bundle match across standard macOS application directories
+        if appURL == nil {
+            let fm = FileManager.default
+            for dir in searchDirs {
+                guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+                if let match = items.first(where: {
+                    $0.lowercased() == "\(resolvedKey).app" || $0.lowercased() == resolvedKey
+                }) {
+                    appURL = URL(fileURLWithPath: dir).appendingPathComponent(match)
+                    break
+                }
             }
         }
 
@@ -383,7 +406,7 @@ public final class MacActuator: DesktopActuator, @unchecked Sendable {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-a", trimmed]
+        proc.arguments = ["-a", resolvedName]
         try proc.run()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
