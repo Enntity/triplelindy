@@ -75,7 +75,7 @@ final class TripleLindyAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "TripleLindy (Glitter sparkscore + q435b)", action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
 
-        let focusItem = NSMenuItem(title: "Focus Command Pill (⌃Space)", action: #selector(focusPill), keyEquivalent: "")
+        let focusItem = NSMenuItem(title: "Focus Command Pill (⌥Space / ⌃Space)", action: #selector(focusPill), keyEquivalent: "")
         focusItem.target = self
         menu.addItem(focusItem)
 

@@ -12,9 +12,10 @@ import Speech
 public final class VoiceController: ObservableObject, @unchecked Sendable {
     @Published public private(set) var isListening: Bool = false
     @Published public private(set) var liveTranscript: String = ""
+    @Published public private(set) var audioLevel: Float = 0.0
     @Published public private(set) var errorMessage: String?
 
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine: AVAudioEngine?
     private let speechRecognizer: SFSpeechRecognizer?
     private let synthesizer = AVSpeechSynthesizer()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -26,12 +27,17 @@ public final class VoiceController: ObservableObject, @unchecked Sendable {
     private var onFinal: ((String) -> Void)?
 
     public init(locale: Locale = Locale(identifier: "en-US")) {
-        self.speechRecognizer = SFSpeechRecognizer(locale: locale)
+        self.speechRecognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
+    }
+
+    @MainActor
+    public func setError(_ message: String) {
+        errorMessage = message
     }
 
     @MainActor
     public func startListening(
-        silenceCommitSeconds: TimeInterval = 0.85,
+        silenceCommitSeconds: TimeInterval = 0.95,
         onPartial: @escaping (String) -> Void,
         onFinal: @escaping (String) -> Void
     ) {
@@ -40,6 +46,7 @@ public final class VoiceController: ObservableObject, @unchecked Sendable {
         self.onFinal = onFinal
         self.lastTranscript = ""
         self.liveTranscript = ""
+        self.audioLevel = 0
         self.errorMessage = nil
 
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
@@ -49,27 +56,52 @@ public final class VoiceController: ObservableObject, @unchecked Sendable {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        request.taskHint = .dictation
+        request.addsPunctuation = true
+        // Allow Apple Speech to run on-device when cached without stalling if offline assets aren't installed.
+        request.requiresOnDeviceRecognition = false
         self.recognitionRequest = request
 
-        let inputNode = audioEngine.inputNode
-        try? inputNode.setVoiceProcessingEnabled(true)
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0 else {
-            errorMessage = "No active microphone input format."
+        // Always create a fresh AVAudioEngine without VoiceProcessingIO so macOS USB/Studio/Bluetooth mics
+        // deliver real native PCM frames instead of silent zero buffers.
+        let engine = AVAudioEngine()
+        self.audioEngine = engine
+        let inputNode = engine.inputNode
+        let hwFormat = inputNode.inputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            errorMessage = "No active microphone input device found."
             return
         }
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak request] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak request, weak self] buffer, _ in
             request?.append(buffer)
+            // Compute quick RMS energy for live pill meter
+            if let ch = buffer.floatChannelData?[0] {
+                let n = Int(buffer.frameLength)
+                if n > 0 {
+                    var sumSq: Float = 0
+                    let stride = max(1, n / 64)
+                    var count = 0
+                    var i = 0
+                    while i < n {
+                        let s = ch[i]
+                        sumSq += s * s
+                        count += 1
+                        i += stride
+                    }
+                    let rms = sqrt(sumSq / Float(max(1, count)))
+                    let norm = min(1.0, max(0.0, rms * 14.0))
+                    Task { @MainActor [weak self] in
+                        self?.audioLevel = norm
+                    }
+                }
+            }
         }
 
         do {
-            audioEngine.prepare()
-            try audioEngine.start()
+            engine.prepare()
+            try engine.start()
             isListening = true
         } catch {
             errorMessage = "Mic start failed: \(error.localizedDescription)"
@@ -94,7 +126,11 @@ public final class VoiceController: ObservableObject, @unchecked Sendable {
                     }
                 } else if let error {
                     if self.isListening {
-                        self.errorMessage = error.localizedDescription
+                        let ns = error as NSError
+                        // Ignore benign cancel error when user stops manually
+                        if ns.code != 216 && ns.code != 203 {
+                            self.errorMessage = error.localizedDescription
+                        }
                         self.stopListening(commitPending: !self.lastTranscript.isEmpty)
                     }
                 }
@@ -110,15 +146,19 @@ public final class VoiceController: ObservableObject, @unchecked Sendable {
         let pending = lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalCb = onFinal
 
-        if audioEngine.isRunning {
-            audioEngine.stop()
+        if let engine = audioEngine {
+            if engine.isRunning {
+                engine.stop()
+            }
+            engine.inputNode.removeTap(onBus: 0)
+            audioEngine = nil
         }
-        audioEngine.inputNode.removeTap(onBus: 0)
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
         recognitionRequest = nil
         recognitionTask = nil
         isListening = false
+        audioLevel = 0
 
         if commitPending && !pending.isEmpty {
             lastTranscript = ""

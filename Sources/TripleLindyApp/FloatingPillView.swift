@@ -11,8 +11,14 @@ final class FloatingPillPanel: NSPanel {
 }
 
 @MainActor
+final class PillFocusBridge: ObservableObject {
+    @Published var focusTrigger: Int = 0
+}
+
+@MainActor
 final class FloatingPillController {
     private var panel: FloatingPillPanel?
+    private let focusBridge = PillFocusBridge()
 
     func attach(engine: TripleLindyEngine, voice: VoiceController) {
         let p = FloatingPillPanel(
@@ -33,6 +39,7 @@ final class FloatingPillController {
         let root = FloatingPillView(
             engine: engine,
             voice: voice,
+            focusBridge: focusBridge,
             onRequestResize: { [weak p] size in
                 guard let p else { return }
                 Self.repositionTopCenter(panel: p, size: size)
@@ -47,13 +54,9 @@ final class FloatingPillController {
 
     func toggleVisibilityAndFocus() {
         guard let panel else { return }
-        if panel.isVisible {
-            panel.orderFrontRegardless()
-            panel.makeKey()
-        } else {
-            panel.orderFrontRegardless()
-            panel.makeKey()
-        }
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        focusBridge.focusTrigger &+= 1
     }
 
     func show() {
@@ -72,8 +75,10 @@ final class FloatingPillController {
 struct FloatingPillView: View {
     @ObservedObject var engine: TripleLindyEngine
     @ObservedObject var voice: VoiceController
+    @ObservedObject var focusBridge: PillFocusBridge
     let onRequestResize: (CGSize) -> Void
 
+    @FocusState private var isCommandFocused: Bool
     @State private var commandText: String = ""
     @State private var showDrawer: Bool = false
     @State private var glitterURLText: String = ""
@@ -100,15 +105,34 @@ struct FloatingPillView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                } else if voice.isListening {
+                    HStack(spacing: 8) {
+                        // Live mic energy bar so you immediately see audio flowing
+                        HStack(spacing: 2) {
+                            ForEach(0..<4, id: \.self) { idx in
+                                let threshold = Float(idx) * 0.22
+                                let lit = voice.audioLevel > threshold
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(lit ? Color.pink : Color.white.opacity(0.20))
+                                    .frame(width: 3, height: lit ? CGFloat(8 + idx * 3) : 6)
+                            }
+                        }
+                        .animation(.easeOut(duration: 0.08), value: voice.audioLevel)
+                        Text(voice.liveTranscript.isEmpty ? "Listening… speak now" : voice.liveTranscript)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(voice.liveTranscript.isEmpty ? .white.opacity(0.75) : .white)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 } else {
                     TextField(
-                        voice.isListening ? (voice.liveTranscript.isEmpty ? "Listening…" : voice.liveTranscript)
-                                          : "Tell TripleLindy what to do (⌃Space)…",
+                        "Tell TripleLindy what to do (⌥Space)…",
                         text: $commandText
                     )
                     .textFieldStyle(.plain)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white)
+                    .focused($isCommandFocused)
                     .onSubmit(submitCommand)
                     .frame(maxWidth: .infinity)
                 }
@@ -204,6 +228,30 @@ struct FloatingPillView: View {
                 )
             }
 
+            // Voice / permission error toast if mic or speech fails
+            if !showDrawer, let vErr = voice.errorMessage, !vErr.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.slash.fill").foregroundStyle(.pink)
+                    Text(vErr)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Perms") {
+                        Task { _ = await MacPermissions.requestVoicePermissions() }
+                    }
+                    .font(.system(size: 11))
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color.black.opacity(0.84))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.pink.opacity(0.5), lineWidth: 1))
+                )
+            }
+
             // Status toast for completed / paused / error / user input needed when drawer is closed
             if !showDrawer, shouldShowBanner {
                 HStack(spacing: 8) {
@@ -247,6 +295,10 @@ struct FloatingPillView: View {
         }
         .onChange(of: showDrawer) { _, _ in updatePanelSize() }
         .onChange(of: engine.phase) { _, _ in updatePanelSize() }
+        .onChange(of: voice.errorMessage) { _, _ in updatePanelSize() }
+        .onChange(of: focusBridge.focusTrigger) { _, _ in
+            isCommandFocused = true
+        }
     }
 
     private var shouldShowBanner: Bool {
@@ -452,7 +504,14 @@ struct FloatingPillView: View {
         }
         Task {
             let perms = await MacPermissions.requestVoicePermissions()
-            guard perms.mic && perms.speech else { return }
+            guard perms.mic && perms.speech else {
+                voice.setError(
+                    !perms.mic
+                        ? "Microphone permission required in System Settings > Privacy & Security > Microphone."
+                        : "Speech Recognition permission required in System Settings > Privacy & Security > Speech Recognition."
+                )
+                return
+            }
             voice.startListening(
                 onPartial: { partial in
                     engine.handlePartialSpeech(partial)
@@ -495,7 +554,7 @@ struct FloatingPillView: View {
         var height: CGFloat = 64
         if case .awaitingConfirmation = engine.phase {
             height += 68
-        } else if !showDrawer && shouldShowBanner {
+        } else if !showDrawer && (shouldShowBanner || (voice.errorMessage != nil && !(voice.errorMessage?.isEmpty ?? true))) {
             height += 48
         }
         if showDrawer {
