@@ -235,6 +235,8 @@ public final class TripleLindyEngine: ObservableObject {
         var consecutiveSameActionCount = 0
         var lastActionSignature: String = ""
         var forceOverviewNextStep = false
+        // Lock protocol once per run so Bank 0 & Bank 1 share identical tool schemas and KV history!
+        let runUsesCompact = config.useCompactReflexProtocol && config.speedMode != .careful
         resetLiveRunLog(goal: trimmed)
 
         for step in 1...max(1, config.maxSteps) {
@@ -329,7 +331,7 @@ public final class TripleLindyEngine: ObservableObject {
             pendingUserRedirect = nil
 
             // 2+3. Execute via Coalesced Single-RTT Binary Hub OR Direct Glitter HTTP/SSE!
-            let useCompactProtocol = config.useCompactReflexProtocol && config.speedMode != .careful && !wantCarefulCapture
+            let useCompactProtocol = runUsesCompact
             let allowDoneShortCircuit = lastActionSucceeded && stepsExecuted >= 1 && !lastActionWasObservational
             if let hub = backend as? any FastHubBackend {
                 do {
@@ -366,7 +368,7 @@ public final class TripleLindyEngine: ObservableObject {
                         watchPayload: watchPayload,
                         chatMessagesWithPlaceholder: messagesWithPlaceholder,
                         tools: useCompactProtocol ? [] : SystemPrompts.q435bTools,
-                        maxTokens: useCompactProtocol ? 96 : 512,
+                        maxTokens: useCompactProtocol ? 96 : (wantCarefulCapture ? 512 : 256),
                         onEvent: { [weak self] ev in
                             Task { @MainActor [weak self] in
                                 guard let self else { return }
@@ -541,7 +543,7 @@ public final class TripleLindyEngine: ObservableObject {
                 kvBank = board.kvBank
                 reasoningEffort = board.reasoningEffort
 
-                let useCompactHere = config.useCompactReflexProtocol && reasoningEffort == "off"
+                let useCompactHere = runUsesCompact
                 let messages = SystemPrompts.buildQ435bMessages(
                     goal: currentGoal,
                     textHistory: textHistory,
@@ -563,7 +565,7 @@ public final class TripleLindyEngine: ObservableObject {
                         tools: useCompactHere ? [] : SystemPrompts.q435bTools,
                         reasoningEffort: reasoningEffort,
                         kvBank: kvBank,
-                        maxTokens: useCompactHere ? 96 : 512,
+                        maxTokens: useCompactHere ? 96 : (kvBank == 0 ? 256 : 512),
                         toolChoice: "auto",
                         stream: true,
                         onEvent: { [weak self] ev in
@@ -674,18 +676,21 @@ public final class TripleLindyEngine: ObservableObject {
             // 4. Gate & execute tool calls, then event-driven settle on live SCStream!
             var preActionSeq = capturer.currentFrameSequence()
             var performedDesktopMutation = false
+            var performedAppOrPageLoad = false
 
             for tc in effectiveToolCalls {
                 if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
 
                 guard let action = tc.toComputerAction() else {
+                    consecutiveNoEffect += 1
+                    appendLiveRunLog("step \(step) [INVALID-TOOL B\(kvBank):\(reasoningEffort)] \(tc.name) args=\(tc.argumentsJSON)")
                     if usedCompactText {
-                        textHistory.append(["role": "user", "content": "Error: invalid arguments for \(tc.name)"])
+                        textHistory.append(["role": "user", "content": "Error: invalid arguments for \(tc.name) (\(tc.argumentsJSON)). Emit a valid tool call."])
                     } else {
                         textHistory.append([
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": "Error: invalid arguments for tool \(tc.name)",
+                            "content": "Error: invalid arguments for tool \(tc.name) (\(tc.argumentsJSON)). Check parameter names and retry.",
                         ])
                     }
                     continue
@@ -858,6 +863,12 @@ public final class TripleLindyEngine: ObservableObject {
                 }
                 if !action.isPurelyObservationalOrControl && !actionErrored {
                     performedDesktopMutation = true
+                    switch action {
+                    case .openApp, .openURL:
+                        performedAppOrPageLoad = true
+                    default:
+                        break
+                    }
                 }
                 takeoverMonitor?.resetMouseAnchor()
 
@@ -891,17 +902,18 @@ public final class TripleLindyEngine: ObservableObject {
                 textHistory = Array(textHistory.suffix(24))
             }
 
-            // Event-driven UI settle: returns in ~16-50 ms when UI visibly paints instead of blind 140 ms sleep!
+            // Event-driven UI settle: quick ~30–150 ms for clicks/typing, slightly longer for page/app loads.
             if performedDesktopMutation && !config.dryRun {
                 _ = await capturer.waitForVisualChange(
                     afterSequence: preActionSeq,
                     minDelta: 0.003,
-                    settleMs: 30,
-                    timeoutMs: 150
+                    settleMs: performedAppOrPageLoad ? 140 : 30,
+                    timeoutMs: performedAppOrPageLoad ? 700 : 150
                 )
             }
         }
 
+        appendLiveRunLog("EXIT step-limit (\(config.maxSteps) steps)")
         phase = .completed(summary: "Reached step limit (\(config.maxSteps) steps).")
         return makeOutcome(steps: stepsExecuted)
     }

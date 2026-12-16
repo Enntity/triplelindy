@@ -42,15 +42,25 @@ public struct ParsedToolCall: Equatable, Sendable {
 
     public func toComputerAction() -> ComputerAction? {
         let args = decodeArguments()
-        switch name {
-        case "click":
+        switch name.lowercased() {
+        case "click", "left_click":
             guard let x = intArg(args["x"]), let y = intArg(args["y"]) else { return nil }
             let button = (args["button"] as? String)?.lowercased() == "right" ? "right" : "left"
             let clicks = max(1, min(3, intArg(args["clicks"]) ?? 1))
             let label = (args["label"] as? String) ?? ""
             return .click(x: clampGrid(x), y: clampGrid(y), button: button, clicks: clicks, label: label)
 
-        case "move":
+        case "rclick", "right_click":
+            guard let x = intArg(args["x"]), let y = intArg(args["y"]) else { return nil }
+            let label = (args["label"] as? String) ?? ""
+            return .click(x: clampGrid(x), y: clampGrid(y), button: "right", clicks: 1, label: label)
+
+        case "dclick", "double_click":
+            guard let x = intArg(args["x"]), let y = intArg(args["y"]) else { return nil }
+            let label = (args["label"] as? String) ?? ""
+            return .click(x: clampGrid(x), y: clampGrid(y), button: "left", clicks: 2, label: label)
+
+        case "move", "move_mouse":
             guard let x = intArg(args["x"]), let y = intArg(args["y"]) else { return nil }
             return .move(x: clampGrid(x), y: clampGrid(y))
 
@@ -59,18 +69,21 @@ public struct ParsedToolCall: Equatable, Sendable {
                   let tx = intArg(args["to_x"]), let ty = intArg(args["to_y"]) else { return nil }
             return .drag(fromX: clampGrid(fx), fromY: clampGrid(fy), toX: clampGrid(tx), toY: clampGrid(ty))
 
-        case "type_text":
-            guard let text = stringArg(args["text"]) else { return nil }
-            let enter = boolArg(args["press_enter"]) ?? false
+        case "type_text", "type", "input_text":
+            guard let text = stringArg(args["text"])
+                ?? stringArg(args["value"])
+                ?? stringArg(args["content"])
+                ?? stringArg(args["query"]) else { return nil }
+            let enter = boolArg(args["press_enter"]) ?? boolArg(args["enter"]) ?? boolArg(args["submit"]) ?? false
             return .typeText(text: text, pressEnter: enter)
 
-        case "hotkey":
+        case "hotkey", "key", "press_key", "shortcut":
             if let arr = args["keys"] as? [Any] {
                 let keys = arr.compactMap { stringArg($0) }.filter { !$0.isEmpty }
                 if !keys.isEmpty { return .hotkey(keys: keys) }
             }
-            if let s = args["keys"] as? String {
-                let keys = s.split(whereSeparator: { $0 == "+" || $0 == "," || $0 == " " }).map(String.init)
+            if let s = stringArg(args["keys"]) ?? stringArg(args["key"]) ?? stringArg(args["shortcut"]) {
+                let keys = s.split(whereSeparator: { $0 == "+" || $0 == "," || $0 == " " }).map(String.init).filter { !$0.isEmpty }
                 if !keys.isEmpty { return .hotkey(keys: keys) }
             }
             return nil
@@ -79,15 +92,18 @@ public struct ParsedToolCall: Equatable, Sendable {
             let x = clampGrid(intArg(args["x"]) ?? 500)
             let y = clampGrid(intArg(args["y"]) ?? 500)
             let dx = intArg(args["dx"]) ?? 0
-            let dy = intArg(args["dy"]) ?? -4
+            var dy = intArg(args["dy"]) ?? -4
+            if args["dy"] == nil, let dir = stringArg(args["direction"])?.lowercased() {
+                dy = dir == "up" ? 5 : -5
+            }
             return .scroll(x: x, y: y, dx: dx, dy: dy)
 
-        case "open_app":
+        case "open_app", "open", "launch_app":
             guard let app = stringArg(args["name"]) ?? stringArg(args["app"]), !app.isEmpty else { return nil }
             return .openApp(name: app)
 
-        case "open_url":
-            guard let url = stringArg(args["url"]), !url.isEmpty else { return nil }
+        case "open_url", "url", "navigate":
+            guard let url = stringArg(args["url"]) ?? stringArg(args["href"]), !url.isEmpty else { return nil }
             return .openURL(url: url)
 
         case "annotate":
@@ -99,10 +115,10 @@ public struct ParsedToolCall: Equatable, Sendable {
             let style = AnnotationStyle(rawValue: styleRaw) ?? .ring
             return .annotate(x: clampGrid(x), y: clampGrid(y), width: w, height: h, label: label, style: style)
 
-        case "clear_annotations":
+        case "clear_annotations", "clear":
             return .clearAnnotations
 
-        case "overview":
+        case "overview", "full_screen", "zoom_out":
             return .overview
 
         case "wait":
@@ -113,11 +129,11 @@ public struct ParsedToolCall: Equatable, Sendable {
             guard let text = stringArg(args["text"]), !text.isEmpty else { return nil }
             return .speak(text: text)
 
-        case "ask_user":
+        case "ask_user", "ask":
             let q = stringArg(args["text"]) ?? stringArg(args["question"]) ?? "Need your input to continue."
             return .askUser(question: q)
 
-        case "done":
+        case "done", "finish", "complete":
             let summary = stringArg(args["text"]) ?? stringArg(args["summary"]) ?? "Done."
             return .done(summary: summary)
 

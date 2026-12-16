@@ -300,7 +300,7 @@ final class HubAndBridgeTests: XCTestCase {
         XCTAssertEqual(decoded.glitterURL.absoluteString, "ws://127.0.0.1:18792/ws/dive")
         XCTAssertTrue(decoded.enableFoveatedCapture)
         XCTAssertEqual(decoded.foveaCaptureWidth, 896)
-        XCTAssertTrue(decoded.useCompactReflexProtocol)
+        XCTAssertFalse(decoded.useCompactReflexProtocol)
     }
 
     func testGoalLikelyTargetsDifferentAppHeuristic() {
@@ -382,5 +382,28 @@ final class HubAndBridgeTests: XCTestCase {
         XCTAssertEqual(backend.calls, 4, "Should retry empty response + reject premature done + execute Terminal + finish")
         XCTAssertEqual(act.ran, [.openApp(name: "Terminal")])
         XCTAssertEqual(outcome.finalPhase, .completed(summary: "Opened Terminal"))
+    }
+
+    func testParsedToolCallAcceptsDefensiveAliases() {
+        XCTAssertEqual(
+            ParsedToolCall(id: "1", name: "type", argumentsJSON: #"{"text":"DGX Spark","enter":true}"#).toComputerAction(),
+            .typeText(text: "DGX Spark", pressEnter: true)
+        )
+        XCTAssertEqual(
+            ParsedToolCall(id: "2", name: "key", argumentsJSON: #"{"key":"cmd+l"}"#).toComputerAction(),
+            .hotkey(keys: ["cmd", "l"])
+        )
+        XCTAssertEqual(
+            ParsedToolCall(id: "3", name: "open", argumentsJSON: #"{"name":"Terminal"}"#).toComputerAction(),
+            .openApp(name: "Terminal")
+        )
+        XCTAssertEqual(
+            ParsedToolCall(id: "4", name: "url", argumentsJSON: #"{"url":"https://www.microcenter.com"}"#).toComputerAction(),
+            .openURL(url: "https://www.microcenter.com")
+        )
+        XCTAssertEqual(
+            ParsedToolCall(id: "5", name: "rclick", argumentsJSON: #"{"x":200,"y":300}"#).toComputerAction(),
+            .click(x: 200, y: 300, button: "right", clicks: 1, label: "")
+        )
     }
 }

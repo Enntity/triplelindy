@@ -99,7 +99,7 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         watchCaptureWidth: Int = 512,
         jpegQuality: Double = 0.72,
         watchJpegQuality: Double = 0.65,
-        useCompactReflexProtocol: Bool = true,
+        useCompactReflexProtocol: Bool = false,
         dryRun: Bool = false,
         enableSafetyGate: Bool = true,
         enableVisionWatch: Bool = true,
@@ -250,8 +250,13 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         if let cid = env["TRIPLELINDY_CLIENT_ID"], !cid.isEmpty {
             cfg.clientId = cid
         }
-        if let comp = env["TRIPLELINDY_COMPACT_PROTOCOL"], ["0", "false", "no"].contains(comp.lowercased()) {
-            cfg.useCompactReflexProtocol = false
+        if let comp = env["TRIPLELINDY_COMPACT_PROTOCOL"] {
+            let l = comp.lowercased()
+            if ["1", "true", "yes"].contains(l) {
+                cfg.useCompactReflexProtocol = true
+            } else if ["0", "false", "no"].contains(l) {
+                cfg.useCompactReflexProtocol = false
+            }
         }
         if let fov = env["TRIPLELINDY_FOVEATED_CAPTURE"], ["0", "false", "no"].contains(fov.lowercased()) {
             cfg.enableFoveatedCapture = false
