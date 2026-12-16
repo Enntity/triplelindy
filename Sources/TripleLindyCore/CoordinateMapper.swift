@@ -55,6 +55,11 @@ public struct CoordinateMapper: Sendable {
     /// Computes a crisp capture resolution whose width and height are exact multiples of 32
     /// (matching Qwen4-VL and d3-ultra ViT `patch_size * spatial_merge_size`) so neither
     /// Sparkle needs to distort the aspect ratio during `smart_resize`.
+    ///
+    /// On standard displays (`aspect <= 2.1`, e.g. 16:10 / 16:9), scales to `maxWidth`.
+    /// On ultrawide / super-ultrawide displays (`aspect > 2.1`, e.g. 21:9 or 32:9 `7680x2160`),
+    /// preserves the equivalent 16:10 ViT pixel/token budget (`maxWidth * maxWidth * 0.625`)
+    /// so vertical UI text isn't crushed down to ~288px while keeping identical ViT latency.
     public static func alignedCaptureSize(
         sourceWidth: Int,
         sourceHeight: Int,
@@ -62,7 +67,15 @@ public struct CoordinateMapper: Sendable {
     ) -> (width: Int, height: Int, visualTokens: Int) {
         let sw = max(vitStride, sourceWidth)
         let sh = max(vitStride, sourceHeight)
-        let scale = sw > maxWidth ? Double(maxWidth) / Double(sw) : 1.0
+        let aspect = Double(sw) / Double(sh)
+        let effectiveMaxW: Double
+        if aspect > 2.1 {
+            let targetArea = Double(maxWidth) * (Double(maxWidth) * 0.625)
+            effectiveMaxW = min(Double(sw), min(Double(maxWidth) * 2.0, sqrt(targetArea * aspect)))
+        } else {
+            effectiveMaxW = Double(maxWidth)
+        }
+        let scale = Double(sw) > effectiveMaxW ? effectiveMaxW / Double(sw) : 1.0
         let rawW = Double(sw) * scale
         let rawH = Double(sh) * scale
         let alignedW = max(vitStride * 4, Int((rawW / Double(vitStride)).rounded()) * vitStride)

@@ -224,6 +224,9 @@ public final class TripleLindyEngine: ObservableObject {
         var consecutiveNoEffect = 0
         var consecutiveLoadingWaits = 0
         var stepsExecuted = 0
+        var consecutiveSameActionCount = 0
+        var lastActionSignature: String = ""
+        resetLiveRunLog(goal: trimmed)
 
         for step in 1...max(1, config.maxSteps) {
             if Task.isCancelled {
@@ -683,9 +686,56 @@ public final class TripleLindyEngine: ObservableObject {
                     }
                 }
 
+                // Loop breaker: never spam identical open_url / open_app calls (or 3x identical clicks)
+                // in a row; instead inform the model and escalate to high-res Bank 1 on the next turn.
+                let actionSig = action.shortDescription
+                if actionSig == lastActionSignature {
+                    consecutiveSameActionCount += 1
+                } else {
+                    lastActionSignature = actionSig
+                    consecutiveSameActionCount = 1
+                }
+                let isIdempotentOpen: Bool = {
+                    switch action {
+                    case .openURL, .openApp: return true
+                    default: return false
+                    }
+                }()
+                if (isIdempotentOpen && consecutiveSameActionCount >= 2) || consecutiveSameActionCount >= 3 {
+                    consecutiveNoEffect += 2
+                    let loopMsg = "Skipped duplicate action (\(actionSig)) — already executed on the previous step. Inspect the current screen and take a different action or call done."
+                    appendLiveRunLog("step \(step) [\(frame.width)x\(frame.height) B\(kvBank):\(reasoningEffort)] LOOP-GUARD \(loopMsg)")
+                    if usedCompactText {
+                        textHistory.append(["role": "user", "content": loopMsg])
+                    } else {
+                        textHistory.append(["role": "tool", "tool_call_id": tc.id, "content": loopMsg])
+                    }
+                    trace.append(StepTraceEntry(
+                        step: step,
+                        bankUsed: kvBank,
+                        effortUsed: reasoningEffort,
+                        actionDescription: "Skipped repeat: \(actionSig)",
+                        q435bTiming: chatResp.timing,
+                        sparkScoreTiming: assessment?.timing,
+                        note: loopMsg
+                    ))
+                    continue
+                }
+
                 preActionSeq = capturer.currentFrameSequence()
                 phase = .acting(step: step, description: action.shortDescription)
                 let resultText = await performActionWithOverlay(action, displayBounds: frame.displayBounds)
+                appendLiveRunLog(
+                    String(
+                        format: "step %d [%dx%d B%d:%@ %.1f tok/s | sc=%.0fms done=%.2f eff=%.2f] %@ -> %@",
+                        step, frame.width, frame.height, kvBank, reasoningEffort,
+                        chatResp.timing.tokPerSec,
+                        assessment?.timing.engineMs ?? 0,
+                        assessment?.goalAchievedProb ?? -1,
+                        assessment?.actionEffectProb ?? -1,
+                        action.shortDescription, resultText
+                    )
+                )
                 stepsExecuted += 1
                 lastActionDesc = action.shortDescription
                 if !action.isPurelyObservationalOrControl {
@@ -1008,5 +1058,29 @@ public final class TripleLindyEngine: ObservableObject {
             trace: trace,
             annotations: activeAnnotations
         )
+    }
+
+    private static var liveRunLogURL: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/TripleLindy", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("last-run.log")
+    }
+
+    private func resetLiveRunLog(goal: String) {
+        let header = "=== TripleLindy run (\(ISO8601DateFormatter().string(from: Date()))) ===\nGoal: \(goal)\n"
+        try? header.data(using: .utf8)?.write(to: Self.liveRunLogURL, options: .atomic)
+    }
+
+    private func appendLiveRunLog(_ line: String) {
+        guard let data = (line + "\n").data(using: .utf8) else { return }
+        let url = Self.liveRunLogURL
+        if let fh = try? FileHandle(forWritingTo: url) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+            try? fh.close()
+        } else {
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }
