@@ -288,8 +288,10 @@ public enum ComputerAction: Equatable, Sendable {
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
     case openApp(name: String)
     case openURL(url: String)
+    case runInTerminal(command: String)
     case annotate(x: Int, y: Int, width: Int, height: Int, label: String, style: AnnotationStyle)
     case clearAnnotations
+    case zoom(x: Int, y: Int, width: Int, height: Int)
     case overview
     case wait(ms: Int)
     case speak(text: String)
@@ -316,10 +318,15 @@ public enum ComputerAction: Equatable, Sendable {
             return "Open app \(name)"
         case let .openURL(url):
             return "Open URL \(url)"
+        case let .runInTerminal(cmd):
+            let preview = cmd.count > 40 ? String(cmd.prefix(40)) + "..." : cmd
+            return "Run in Terminal: \(preview)"
         case let .annotate(_, _, _, _, label, style):
             return "Annotate (\(style.rawValue)) \"\(label)\""
         case .clearAnnotations:
             return "Clear annotations"
+        case let .zoom(x, y, w, h):
+            return "Zoom (\(x), \(y)) \(w)x\(h)"
         case .overview:
             return "Zoom out to full display"
         case let .wait(ms):
@@ -335,7 +342,7 @@ public enum ComputerAction: Equatable, Sendable {
 
     public var isPurelyObservationalOrControl: Bool {
         switch self {
-        case .annotate, .clearAnnotations, .overview, .wait, .speak, .askUser, .done, .move:
+        case .annotate, .clearAnnotations, .zoom, .overview, .wait, .speak, .askUser, .done, .move:
             return true
         default:
             return false
@@ -344,7 +351,7 @@ public enum ComputerAction: Equatable, Sendable {
 
     public var isReadOnlyOrNavigation: Bool {
         switch self {
-        case .scroll, .move, .annotate, .clearAnnotations, .overview, .wait, .speak, .askUser, .done:
+        case .scroll, .move, .annotate, .clearAnnotations, .zoom, .overview, .wait, .speak, .askUser, .done:
             return true
         default:
             return false
@@ -374,17 +381,23 @@ public struct UIElementHint: Codable, Equatable, Sendable {
 public struct DesktopContext: Equatable, Sendable {
     public var frontmostApp: String
     public var windowTitle: String
+    public var activeURL: String
+    public var pageTextPreview: String
     public var displayBounds: CGRect
     public var elements: [UIElementHint]
 
     public init(
         frontmostApp: String = "",
         windowTitle: String = "",
+        activeURL: String = "",
+        pageTextPreview: String = "",
         displayBounds: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900),
         elements: [UIElementHint] = []
     ) {
         self.frontmostApp = frontmostApp
         self.windowTitle = windowTitle
+        self.activeURL = activeURL
+        self.pageTextPreview = pageTextPreview
         self.displayBounds = displayBounds
         self.elements = elements
     }
@@ -398,8 +411,14 @@ public struct DesktopContext: Equatable, Sendable {
                 lines.append("App: \(frontmostApp) | Window: \(windowTitle)")
             }
         }
+        if !activeURL.isEmpty {
+            lines.append("Active URL: \(activeURL)")
+        }
+        if !pageTextPreview.isEmpty {
+            lines.append("Visible DOM text excerpt:\n\(pageTextPreview)")
+        }
         if !elements.isEmpty {
-            lines.append("Interactive AX elements (normalized 0-1000 center):")
+            lines.append("Interactive UI elements (normalized 0-1000 center):")
             for el in elements.prefix(maxElements) {
                 let val = el.valuePreview.isEmpty ? "" : " val=\"\(el.valuePreview)\""
                 lines.append("- [\(el.role)] \"\(el.title)\"\(val) @ (\(el.normX), \(el.normY))")

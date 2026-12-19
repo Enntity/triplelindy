@@ -256,6 +256,18 @@ final class LiveE2EGroundingTests: XCTestCase {
                 }
                 return "Pressed \(keys.joined(separator: "+"))"
 
+            case let .runInTerminal(command):
+                frontmostApp = "Terminal"
+                let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+                terminalCommands.append(cmd)
+                var lines = ["user@mac ~ % \(cmd)"]
+                if cmd.lowercased().contains("claude") {
+                    lines.append("Claude Code v2.1 — Interactive Session Ready")
+                    lines.append("> ")
+                }
+                page = .terminalWindow(lines: lines)
+                return "Launched in Terminal: \(cmd)"
+
             case let .scroll(_, _, _, dy):
                 // Match MacActuator's exact unit rule (<=20 -> lines * 24px, >20 -> pixels clamped [-600, 600])
                 let pxDelta: CGFloat = abs(dy) <= 20 ? CGFloat(-dy * 24) : CGFloat(max(-600, min(600, -dy)))

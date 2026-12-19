@@ -104,6 +104,18 @@ public enum SafetyPolicy {
             }
             return nil
 
+        case let .runInTerminal(command):
+            let lower = command.lowercased()
+            let dangerousShellPatterns = [
+                "rm -rf", "rm -fr", "sudo ", "mkfs", "dd if=", "shutdown", "reboot",
+                "chmod 777", "git push --force", "git push -f",
+                "drop table", "delete from", "| sh", "| bash", "> /dev/",
+            ]
+            for pat in dangerousShellPatterns where lower.contains(pat) {
+                return "Potentially destructive Terminal command containing \"\(pat.trimmingCharacters(in: .whitespaces))\""
+            }
+            return nil
+
         default:
             return nil
         }
@@ -143,7 +155,7 @@ public enum SafetyPolicy {
                 }
             }
             return true
-        case .click, .drag:
+        case .click, .drag, .runInTerminal:
             return true
         default:
             return false

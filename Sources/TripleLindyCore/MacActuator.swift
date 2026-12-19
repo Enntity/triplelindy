@@ -167,12 +167,16 @@ public final class MacActuator: DesktopActuator, @unchecked Sendable {
             if !opened { throw ActuatorError.invalidURL(raw) }
             return "Opened \(url.absoluteString)"
 
+        case let .runInTerminal(command):
+            try runCommandInTerminal(command)
+            return "Launched in Terminal: \(command)"
+
         case let .wait(ms):
             let clamped = UInt64(max(30, min(ms, 5000)))
             try await Task.sleep(nanoseconds: clamped * 1_000_000)
             return "Waited \(clamped) ms"
 
-        case .annotate, .clearAnnotations, .overview, .speak, .askUser, .done:
+        case .annotate, .clearAnnotations, .zoom, .overview, .speak, .askUser, .done:
             return action.shortDescription
         }
     }
@@ -433,6 +437,27 @@ public final class MacActuator: DesktopActuator, @unchecked Sendable {
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
             throw ActuatorError.appNotFound(trimmed)
+        }
+    }
+
+    private func runCommandInTerminal(_ command: String) throws {
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+        let script = """
+        tell application "Terminal"
+            activate
+            do script "\(escaped)"
+        end tell
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        try proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            throw ActuatorError.appNotFound("Terminal")
         }
     }
 

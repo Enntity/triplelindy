@@ -66,6 +66,7 @@ public final class TripleLindyEngine: ObservableObject {
     private let contextProvider: any DesktopContextProvider
     private let actuator: any DesktopActuator
     private let takeoverMonitor: TakeoverMonitor?
+    private var cdpBridge: CDPBrowserBridge?
     private let onSpeak: (@MainActor (String) -> Void)?
     private let externalConfirmationHandler: ConfirmationHandler?
 
@@ -95,6 +96,7 @@ public final class TripleLindyEngine: ObservableObject {
         self.takeoverMonitor = enableTakeoverMonitor
             ? TakeoverMonitor(thresholdPx: config.takeoverMouseThresholdPx)
             : nil
+        self.cdpBridge = config.enableCDPBridge ? CDPBrowserBridge(port: config.cdpPort) : nil
         self.externalConfirmationHandler = externalConfirmationHandler
         self.onSpeak = onSpeak
     }
@@ -109,6 +111,7 @@ public final class TripleLindyEngine: ObservableObject {
     public func updateConfig(_ newConfig: TripleLindyConfig) {
         self.config = newConfig
         self.backend = Self.makeDefaultBackend(config: newConfig)
+        self.cdpBridge = newConfig.enableCDPBridge ? CDPBrowserBridge(port: newConfig.cdpPort) : nil
         self.bank0Warmed = false
         self.isConnected = false
     }
@@ -231,9 +234,12 @@ public final class TripleLindyEngine: ObservableObject {
         var consecutiveLoadingWaits = 0
         var consecutiveUnparsed = 0
         var prematureDoneNudges = 0
+        var doneVerificationRetries = 0
+        var consecutiveStaleAborts = 0
         var stepsExecuted = 0
         var recentActionSignatures: [String] = []
         var lastCaptureBounds: CGRect? = nil
+        var pendingZoomRect: CGRect? = nil
         var forceOverviewNextStep = false
         var forceBank1NextStep = false
         // Lock protocol once per run so Bank 0 & Bank 1 share identical tool schemas and KV history!
@@ -259,10 +265,13 @@ public final class TripleLindyEngine: ObservableObject {
 
             let wantCarefulCapture = config.speedMode == .careful || consecutiveNoEffect >= 1 || forceBank1NextStep
 
-            // Foveated Active-Window Capture: stay stably locked onto the active window across steps
-            // (never flip-flop between FOVEA and FULL on minor no-effect ticks, which shifts 0..1000 coordinates!).
-            // Zoom out to full display only when `overview()` was requested, on app-launch Step 1, or when no window exists.
+            // Foveated Active-Window Capture & On-Demand Retina Zoom:
+            // If Q435B requested `zoom(x, y, w, h)`, grab a native 2× Retina close-up of that rect for one step;
+            // otherwise stay stably locked onto the active window (never flip-flopping on minor no-effect ticks).
+            let activeZoomRect = pendingZoomRect
+            pendingZoomRect = nil
             let foveaRegion: FoveaRegion? = {
+                if activeZoomRect != nil { return nil }
                 guard config.enableFoveatedCapture, !forceOverviewNextStep else {
                     return nil
                 }
@@ -274,9 +283,15 @@ public final class TripleLindyEngine: ObservableObject {
             }()
             forceOverviewNextStep = false
 
+            let targetFocusRect = activeZoomRect ?? foveaRegion?.rect
+            let targetFocusLabel = activeZoomRect != nil ? "Zoom" : (foveaRegion?.appName ?? "")
+
             let actionCapWidth: Int
             let watchCapWidth: Int
-            if foveaRegion != nil {
+            if activeZoomRect != nil {
+                actionCapWidth = max(config.foveaCaptureWidth, 1024)
+                watchCapWidth = shouldRunVisionWatch ? min(config.watchCaptureWidth, 512) : 0
+            } else if foveaRegion != nil {
                 actionCapWidth = wantCarefulCapture ? max(config.foveaCaptureWidth, 1024) : config.foveaCaptureWidth
                 watchCapWidth = shouldRunVisionWatch ? min(config.watchCaptureWidth, 512) : 0
             } else {
@@ -288,22 +303,24 @@ public final class TripleLindyEngine: ObservableObject {
             let frame: CapturedFrame
             let watchFrame: CapturedFrame?
             let capTiming: CaptureMicroTiming
-            let desktopCtx: DesktopContext
+            let preInferenceState: WindowStateToken
+            var desktopCtx: DesktopContext
             do {
-                let targetInspectBounds = foveaRegion?.rect ?? activeDisplayBounds
+                let targetInspectBounds = targetFocusRect ?? activeDisplayBounds
                 async let capTask = capturer.captureDualScale(
                     actionMaxWidth: actionCapWidth,
                     actionQuality: config.jpegQuality,
                     watchMaxWidth: watchCapWidth,
                     watchQuality: config.watchJpegQuality,
-                    focusRect: foveaRegion?.rect,
-                    focusedAppName: foveaRegion?.appName ?? ""
+                    focusRect: targetFocusRect,
+                    focusedAppName: targetFocusLabel
                 )
                 async let axTask = contextProvider.inspect(displayBounds: targetInspectBounds)
                 let capRes = try await capTask
                 frame = capRes.actionFrame
                 watchFrame = capRes.watchFrame
                 capTiming = capRes.timing
+                preInferenceState = capturer.captureWindowStateToken()
                 activeDisplayBounds = frame.fullDisplayBounds
                 activeFocusBounds = frame.isFoveated ? frame.displayBounds : nil
                 activeFocusAppName = frame.isFoveated ? frame.focusedAppName : ""
@@ -313,6 +330,22 @@ public final class TripleLindyEngine: ObservableObject {
                     desktopCtx = await contextProvider.inspect(displayBounds: frame.displayBounds)
                 } else {
                     desktopCtx = initialCtx
+                }
+                // Optional <5 ms native Swift Chrome CDP enrichment (0.00 ms negative-cached when CDP port is closed).
+                if config.enableCDPBridge, let cdp = cdpBridge,
+                   CDPBrowserBridge.isChromiumApp(desktopCtx.frontmostApp),
+                   let cdpSnap = await cdp.inspectActiveTab(
+                       frontmostApp: desktopCtx.frontmostApp,
+                       windowTitle: desktopCtx.windowTitle,
+                       windowBounds: preInferenceState.frontmostWindowBounds,
+                       captureBounds: frame.displayBounds
+                   ) {
+                    if !cdpSnap.url.isEmpty { desktopCtx.activeURL = cdpSnap.url }
+                    if !cdpSnap.title.isEmpty { desktopCtx.windowTitle = cdpSnap.title }
+                    if !cdpSnap.textPreview.isEmpty { desktopCtx.pageTextPreview = cdpSnap.textPreview }
+                    if !cdpSnap.elements.isEmpty {
+                        desktopCtx.elements = Array((cdpSnap.elements + desktopCtx.elements).prefix(28))
+                    }
                 }
             } catch {
                 appendLiveRunLog("EXIT step \(step) capture-error: \(error.localizedDescription)")
@@ -696,7 +729,7 @@ public final class TripleLindyEngine: ObservableObject {
             var performedDesktopMutation = false
             var performedAppOrPageLoad = false
 
-            for tc in effectiveToolCalls {
+            for (tcIndex, tc) in effectiveToolCalls.enumerated() {
                 if Task.isCancelled { return makeOutcome(steps: stepsExecuted) }
 
                 guard let action = tc.toComputerAction() else {
@@ -743,6 +776,51 @@ public final class TripleLindyEngine: ObservableObject {
                             note: nudge
                         ))
                         continue
+                    }
+
+                    // Evidence-backed Final-Answer Assessor via resident SparkScore (~140 ms once on done()):
+                    // verifies that factual claims/prices in `summary` actually match the visible screenshot!
+                    if config.enableDoneVerification,
+                       capabilities.scorer,
+                       doneVerificationRetries < 2,
+                       step < config.maxSteps,
+                       Self.shouldVerifyDoneSummary(goal: currentGoal, summary: summary) {
+                        phase = .acting(step: step, description: "SparkScore verifying answer…")
+                        if let vCheck = await verifyDoneWithSparkScore(
+                            goal: currentGoal,
+                            proposedSummary: summary,
+                            frame: frame,
+                            desktopContext: desktopCtx
+                        ) {
+                            lastSparkScoreTiming = vCheck.timing
+                            if !vCheck.supported {
+                                doneVerificationRetries += 1
+                                consecutiveNoEffect += 2
+                                forceBank1NextStep = true
+                                let sPct = Int((vCheck.supportedProb * 100).rounded())
+                                let aPct = Int((vCheck.answeredProb * 100).rounded())
+                                let rejectMsg = "SparkScore visual verification rejected your proposed answer (\"\(summary)\") because it does not match what is visibly shown on the current screenshot (supported=\(sPct)%, answered=\(aPct)%). Re-read the screenshot carefully — call zoom(x,y,w,h) if text is small — and either keep searching or call done() reporting ONLY what is directly visible on screen."
+                                appendLiveRunLog("step \(step) [DONE-VERIFY-REJECT #\(doneVerificationRetries) supported=\(sPct)% answered=\(aPct)%] \"\(summary)\"")
+                                if usedCompactText {
+                                    textHistory.append(["role": "user", "content": rejectMsg])
+                                } else {
+                                    textHistory.append(["role": "tool", "tool_call_id": tc.id, "content": rejectMsg])
+                                }
+                                trace.append(StepTraceEntry(
+                                    step: step,
+                                    bankUsed: kvBank,
+                                    effortUsed: reasoningEffort,
+                                    actionDescription: "SparkScore rejected ungrounded answer",
+                                    q435bTiming: chatResp.timing,
+                                    sparkScoreTiming: vCheck.timing,
+                                    note: rejectMsg
+                                ))
+                                continue
+                            } else {
+                                let sPct = Int((vCheck.supportedProb * 100).rounded())
+                                appendLiveRunLog("step \(step) [DONE-VERIFY-OK supported=\(sPct)%] \"\(summary)\"")
+                            }
+                        }
                     }
 
                     appendLiveRunLog("EXIT step \(step) done: \(summary)")
@@ -864,16 +942,82 @@ public final class TripleLindyEngine: ObservableObject {
                     continue
                 }
 
+                // State-Bound Input Freshness Guard (~0.05 ms):
+                // Before firing a coordinate- or focus-sensitive CGEvent on the first action of a turn,
+                // verify the active app/window (and screen luma for clicks/drags) didn't shift while
+                // the model was thinking. If stale, abort BEFORE clicking so we never hit a wrong tab/window!
+                if tcIndex == 0 && config.enableFreshnessGuard && consecutiveStaleAborts < 2 {
+                    let isCoordInput: Bool = {
+                        switch action {
+                        case .click, .drag, .scroll: return true
+                        default: return false
+                        }
+                    }()
+                    let isFocusInput: Bool = {
+                        switch action {
+                        case .typeText, .hotkey: return true
+                        default: return false
+                        }
+                    }()
+                    if isCoordInput || isFocusInput {
+                        let liveState = capturer.captureWindowStateToken()
+                        if let stale = preInferenceState.staleReason(
+                            comparedTo: liveState,
+                            checkLuma: isCoordInput
+                        ) {
+                            consecutiveStaleAborts += 1
+                            let abortMsg = "Aborted stale \(action.shortDescription) before firing because \(stale). Re-capturing fresh frame now."
+                            appendLiveRunLog("step \(step) [FRESHNESS-ABORT #\(consecutiveStaleAborts)] \(abortMsg)")
+                            if usedCompactText {
+                                textHistory.append(["role": "user", "content": abortMsg])
+                            } else {
+                                textHistory.append(["role": "tool", "tool_call_id": tc.id, "content": abortMsg])
+                            }
+                            trace.append(StepTraceEntry(
+                                step: step,
+                                bankUsed: kvBank,
+                                effortUsed: reasoningEffort,
+                                actionDescription: "Aborted stale: \(action.shortDescription)",
+                                q435bTiming: chatResp.timing,
+                                sparkScoreTiming: assessment?.timing,
+                                note: abortMsg
+                            ))
+                            break
+                        }
+                    }
+                }
+                consecutiveStaleAborts = 0
+
                 preActionSeq = capturer.currentFrameSequence()
                 phase = .acting(step: step, description: action.shortDescription)
                 if case .overview = action {
                     forceOverviewNextStep = true
                 }
-                let resultText = await performActionWithOverlay(
-                    action,
-                    captureBounds: frame.displayBounds,
-                    fullDisplayBounds: frame.fullDisplayBounds
-                )
+                if case let .zoom(zx, zy, zw, zh) = action {
+                    pendingZoomRect = Self.computeRetinaZoomRect(
+                        x: zx,
+                        y: zy,
+                        width: zw,
+                        height: zh,
+                        captureBounds: frame.displayBounds,
+                        fullDisplayBounds: frame.fullDisplayBounds
+                    )
+                }
+                let resultText: String
+                if case let .openURL(rawURL) = action,
+                   !config.dryRun,
+                   config.enableCDPBridge,
+                   let cdp = cdpBridge,
+                   CDPBrowserBridge.isChromiumApp(desktopCtx.frontmostApp),
+                   await cdp.navigateActiveTab(url: rawURL, preferredTitle: desktopCtx.windowTitle) {
+                    resultText = "Navigated active browser tab via CDP to \(rawURL)"
+                } else {
+                    resultText = await performActionWithOverlay(
+                        action,
+                        captureBounds: frame.displayBounds,
+                        fullDisplayBounds: frame.fullDisplayBounds
+                    )
+                }
                 let viewTag = frame.isFoveated
                     ? "FOVEA:\(frame.focusedAppName.isEmpty ? "win" : frame.focusedAppName)"
                     : "FULL"
@@ -1210,6 +1354,9 @@ public final class TripleLindyEngine: ObservableObject {
         case .overview:
             return "Zoomed out to full display for next frame"
 
+        case let .zoom(x, y, w, h):
+            return "Zooming into (\(x), \(y)) \(w)x\(h) at native Retina resolution on next frame"
+
         case let .speak(text):
             if config.speakFeedback { onSpeak?(text) }
             return "Spoke status: \(text)"
@@ -1232,6 +1379,89 @@ public final class TripleLindyEngine: ObservableObject {
                 return "Error executing \(action.shortDescription): \(error.localizedDescription)"
             }
         }
+    }
+
+    private struct DoneVerificationResult {
+        let supported: Bool
+        let supportedProb: Double
+        let answeredProb: Double
+        let timing: SparkScoreTiming
+    }
+
+    private func verifyDoneWithSparkScore(
+        goal: String,
+        proposedSummary: String,
+        frame: CapturedFrame,
+        desktopContext: DesktopContext
+    ) async -> DoneVerificationResult? {
+        let payload = SystemPrompts.doneVerificationPayload(
+            goal: goal,
+            proposedSummary: proposedSummary,
+            desktopContext: desktopContext
+        )
+        do {
+            let resp = try await backend.scoreSystemOne(
+                state: payload.state,
+                knowledge: nil,
+                images: [frame.dataURL],
+                remember: false,
+                priority: nil,
+                questions: payload.questions
+            )
+            // Fail open if a mock/non-supporting scorer returns empty answers.
+            guard resp.answers["supported_by_screen"] != nil else { return nil }
+            let sup = resp.noul("supported_by_screen")
+            let ans = resp.answers["goal_answered"] != nil ? resp.noul("goal_answered") : 1.0
+            return DoneVerificationResult(
+                supported: sup >= 0.65 && ans >= 0.55,
+                supportedProb: sup,
+                answeredProb: ans,
+                timing: resp.timing
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    /// Returns true when a proposed `done(summary)` makes factual/numeric claims or answers a lookup
+    /// goal (worth a single ~140 ms SparkScore visual check to block hallucinations), and false for
+    /// simple imperative actions like "Open Safari" so they stay 0 ms overhead.
+    public nonisolated static func shouldVerifyDoneSummary(goal: String, summary: String) -> Bool {
+        if summary.contains("$") || summary.contains(where: \.isNumber) {
+            return true
+        }
+        let g = goal.lowercased()
+        let lookupTerms = [
+            "find ", "price", "how much", "cost", "what is", "what's", "whats",
+            "check ", "search ", "look up", "lookup", "status", "read ",
+            "tell me", "verify ", "count ", "list ", "compare ",
+        ]
+        return lookupTerms.contains { g.contains($0) }
+    }
+
+    /// Computes a clamped global display rectangle for native Retina `zoom(x, y, width, height)`.
+    public nonisolated static func computeRetinaZoomRect(
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        captureBounds: CGRect,
+        fullDisplayBounds: CGRect
+    ) -> CGRect {
+        let raw = CoordinateMapper.normalizedCenterRectToDisplayRect(
+            x: Double(x),
+            y: Double(y),
+            width: Double(width),
+            height: Double(height),
+            displayBounds: captureBounds
+        )
+        let w = min(fullDisplayBounds.width, max(220.0, raw.width))
+        let h = min(fullDisplayBounds.height, max(160.0, raw.height))
+        var ox = raw.midX - w * 0.5
+        var oy = raw.midY - h * 0.5
+        ox = min(max(ox, fullDisplayBounds.minX), max(fullDisplayBounds.minX, fullDisplayBounds.maxX - w))
+        oy = min(max(oy, fullDisplayBounds.minY), max(fullDisplayBounds.minY, fullDisplayBounds.maxY - h))
+        return CGRect(x: ox, y: oy, width: w, height: h).integral
     }
 
     private nonisolated static func trailingRepeatCount(_ items: [String]) -> Int {

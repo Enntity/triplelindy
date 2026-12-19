@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import os
 
 /// Reads frontmost app metadata and interactive macOS Accessibility element centers.
 public protocol DesktopContextProvider: Sendable {
@@ -53,7 +54,13 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         kAXSizeAttribute as CFString,
     ] as CFArray
 
+    private static let chromiumAppHints: [String] = [
+        "chrome", "brave", "arc", "edge", "chromium", "electron",
+        "antigravity", "cursor", "code", "slack", "discord",
+    ]
+
     private let wallBudgetMs: Double
+    private let enhancedPIDs = OSAllocatedUnfairLock(initialState: Set<pid_t>())
 
     public init(wallBudgetMs: Double = 20.0) {
         self.wallBudgetMs = max(5.0, wallBudgetMs)
@@ -72,6 +79,23 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.05) // 50 ms hard IPC cap
 
+        // Chromium / Electron apps lazily expose their AX tree only after AXEnhancedUserInterface=true.
+        // Enable once per PID BEFORE walking so the very first step gets real interactive elements.
+        let lowerApp = appName.lowercased()
+        let isChromium = Self.chromiumAppHints.contains { lowerApp.contains($0) }
+        var justEnabledEnhanced = false
+        if isChromium {
+            let needsEnable = enhancedPIDs.withLock { set -> Bool in
+                if set.contains(pid) { return false }
+                set.insert(pid)
+                return true
+            }
+            if needsEnable {
+                AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                justEnabledEnhanced = true
+            }
+        }
+
         var focusedWinObj: CFTypeRef?
         let winErr = AXUIElementCopyAttributeValue(
             appElem,
@@ -80,29 +104,41 @@ public final class MacAccessibilityInspector: DesktopContextProvider, @unchecked
         )
         let rootWindow: AXUIElement
         var windowTitle = ""
+        var activeURL = ""
         if winErr == .success, let focusedWinObj, CFGetTypeID(focusedWinObj) == AXUIElementGetTypeID() {
             rootWindow = (focusedWinObj as! AXUIElement)
             AXUIElementSetMessagingTimeout(rootWindow, 0.05)
             windowTitle = axString(rootWindow, kAXTitleAttribute as CFString) ?? ""
+            if let doc = axString(rootWindow, kAXDocumentAttribute as CFString), !doc.isEmpty {
+                activeURL = doc
+            }
         } else {
             rootWindow = appElem
         }
 
-        let elements = collectInteractiveElements(
+        var elements = collectInteractiveElements(
             root: rootWindow,
             displayBounds: displayBounds,
             maxDepth: 9,
             maxVisited: 320,
             maxResults: 28
         )
-        if elements.isEmpty {
-            // Chromium / Electron apps lazily expose their AX tree only after AXEnhancedUserInterface is enabled.
-            AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        // One-time brief re-walk right after enabling AXEnhancedUserInterface if Chromium hadn't materialized yet.
+        if elements.isEmpty && justEnabledEnhanced {
+            try? await Task.sleep(nanoseconds: 18_000_000)
+            elements = collectInteractiveElements(
+                root: rootWindow,
+                displayBounds: displayBounds,
+                maxDepth: 9,
+                maxVisited: 320,
+                maxResults: 28
+            )
         }
 
         return DesktopContext(
             frontmostApp: appName,
             windowTitle: windowTitle,
+            activeURL: activeURL,
             displayBounds: displayBounds,
             elements: elements
         )

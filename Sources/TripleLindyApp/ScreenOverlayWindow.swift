@@ -90,7 +90,10 @@ struct ScreenOverlayView: View {
                                     lineWidth: 2.5
                                 )
                             if !engine.activeFocusAppName.isEmpty {
-                                Text("Fovea · \(engine.activeFocusAppName)")
+                                let badgeText = engine.activeFocusAppName == "Zoom"
+                                    ? "Retina Zoom"
+                                    : "Fovea · \(engine.activeFocusAppName)"
+                                Text(badgeText)
                                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.white.opacity(0.92))
                                     .padding(.horizontal, 8)

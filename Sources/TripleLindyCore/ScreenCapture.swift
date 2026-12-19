@@ -60,6 +60,68 @@ public struct CaptureMicroTiming: Equatable, Sendable {
     }
 }
 
+/// Lightweight (~0.05 ms) snapshot of foreground window & luma state used by TripleLindy's
+/// state-bound input freshness guard to abort stale clicks/drags when focus shifts mid-inference.
+public struct WindowStateToken: Equatable, Sendable {
+    public var frontmostPID: pid_t
+    public var frontmostApp: String
+    public var frontmostWindowBounds: CGRect
+    public var frameSequence: UInt64
+    public var luma: LumaGrid?
+
+    public static let empty = WindowStateToken(
+        frontmostPID: 0,
+        frontmostApp: "",
+        frontmostWindowBounds: .zero,
+        frameSequence: 0,
+        luma: nil
+    )
+
+    public init(
+        frontmostPID: pid_t = 0,
+        frontmostApp: String = "",
+        frontmostWindowBounds: CGRect = .zero,
+        frameSequence: UInt64 = 0,
+        luma: LumaGrid? = nil
+    ) {
+        self.frontmostPID = frontmostPID
+        self.frontmostApp = frontmostApp
+        self.frontmostWindowBounds = frontmostWindowBounds
+        self.frameSequence = frameSequence
+        self.luma = luma
+    }
+
+    /// Returns a human-readable staleness reason if the desktop shifted materially since this
+    /// token was captured, or `nil` when safe to dispatch the input event.
+    public func staleReason(
+        comparedTo current: WindowStateToken,
+        checkLuma: Bool = true,
+        minLumaDrift: Double = 0.09
+    ) -> String? {
+        if frontmostPID != 0 && current.frontmostPID != 0 && frontmostPID != current.frontmostPID {
+            let oldName = frontmostApp.isEmpty ? "PID \(frontmostPID)" : frontmostApp
+            let newName = current.frontmostApp.isEmpty ? "PID \(current.frontmostPID)" : current.frontmostApp
+            return "frontmost app changed from \(oldName) to \(newName)"
+        }
+        if !frontmostWindowBounds.isEmpty && !current.frontmostWindowBounds.isEmpty {
+            let moved = abs(frontmostWindowBounds.origin.x - current.frontmostWindowBounds.origin.x) > 48
+                || abs(frontmostWindowBounds.origin.y - current.frontmostWindowBounds.origin.y) > 48
+                || abs(frontmostWindowBounds.width - current.frontmostWindowBounds.width) > 48
+                || abs(frontmostWindowBounds.height - current.frontmostWindowBounds.height) > 48
+            if moved {
+                return "active window moved or resized before action landed"
+            }
+        }
+        if checkLuma, let base = luma, let cur = current.luma {
+            let delta = cur.meanAbsDelta(from: base)
+            if delta >= minLumaDrift {
+                return String(format: "screen visibly changed (delta=%.2f) before click landed", delta)
+            }
+        }
+        return nil
+    }
+}
+
 /// Active frontmost-window capture crop used by foveated capture (`SCStreamConfiguration.sourceRect`).
 public struct FoveaRegion: Equatable, Sendable {
     public var rect: CGRect
@@ -85,6 +147,8 @@ public protocol ScreenCapturer: Sendable {
     func startStreamIfSupported(maxWidth: Int) async
     func stopStream() async
     func currentFrameSequence() -> UInt64
+    /// Lightweight (~0.05 ms) snapshot of active window & luma state for state-bound input gating.
+    func captureWindowStateToken() -> WindowStateToken
     /// Waits for a visible screen update after an action (event-driven settle instead of blind sleep).
     func waitForVisualChange(afterSequence: UInt64, minDelta: Double, settleMs: Int, timeoutMs: Int) async -> Double
     /// Returns a padded global display rect around the active frontmost window when foveating yields
@@ -111,6 +175,7 @@ public extension ScreenCapturer {
     func startStreamIfSupported(maxWidth: Int) async {}
     func stopStream() async {}
     func currentFrameSequence() -> UInt64 { 0 }
+    func captureWindowStateToken() -> WindowStateToken { .empty }
     func activeWindowFovea(padding: CGFloat) -> FoveaRegion? { nil }
     func waitForVisualChange(afterSequence: UInt64, minDelta: Double, settleMs: Int, timeoutMs: Int) async -> Double {
         try? await Task.sleep(nanoseconds: UInt64(max(20, min(settleMs, timeoutMs))) * 1_000_000)
@@ -358,6 +423,37 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
 
     public func currentFrameSequence() -> UInt64 {
         stateLock.withLock { $0.sequence }
+    }
+
+    public func captureWindowStateToken() -> WindowStateToken {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontPID = front?.processIdentifier ?? 0
+        let appName = front?.localizedName ?? ""
+        var winBounds: CGRect = .zero
+        if frontPID != 0 && frontPID != ownPID,
+           let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for entry in infoList {
+                guard let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber,
+                      pidNum.int32Value == frontPID else { continue }
+                let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+                guard layer == 0 else { continue }
+                if let bd = entry[kCGWindowBounds as String] as? NSDictionary,
+                   let rect = CGRect(dictionaryRepresentation: bd),
+                   rect.width >= 200, rect.height >= 140 {
+                    winBounds = rect
+                    break
+                }
+            }
+        }
+        let (seq, luma) = stateLock.withLock { ($0.sequence, $0.luma) }
+        return WindowStateToken(
+            frontmostPID: frontPID == ownPID ? 0 : frontPID,
+            frontmostApp: frontPID == ownPID ? "" : appName,
+            frontmostWindowBounds: winBounds,
+            frameSequence: seq,
+            luma: luma
+        )
     }
 
     public func startStreamIfSupported(maxWidth: Int) async {
@@ -669,7 +765,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
             let isFoveatedNow: Bool
             if let f = focusRect {
                 let clipped = f.intersection(streamFullBounds).integral
-                if !clipped.isNull, clipped.width >= 320, clipped.height >= 220 {
+                if !clipped.isNull, clipped.width >= 200, clipped.height >= 140 {
                     desiredGlobal = clipped
                     isFoveatedNow = !rectsClose(clipped, streamFullBounds, tol: 16)
                 } else {
@@ -681,9 +777,12 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
                 isFoveatedNow = false
             }
 
+            // On 2× Retina displays, allow small zoomed regions (`zoom()`) to sample true 2× Retina
+            // backing pixels up to `actionMaxWidth` instead of capping at 1× logical points.
+            let retinaScale: CGFloat = isFoveatedNow ? 2.0 : 1.0
             let desiredStreamSize = CoordinateMapper.alignedCaptureSize(
-                sourceWidth: Int(desiredGlobal.width),
-                sourceHeight: Int(desiredGlobal.height),
+                sourceWidth: Int((desiredGlobal.width * retinaScale).rounded()),
+                sourceHeight: Int((desiredGlobal.height * retinaScale).rounded()),
                 maxWidth: isFoveatedNow ? max(actionMaxWidth, 896) : max(actionMaxWidth, streamWidth)
             )
             let needsReconfig = !rectsClose(streamSourceRect, desiredGlobal, tol: 16)
@@ -743,7 +842,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         let expectedRect: CGRect = {
             if let f = focusRect, !snapshot.2.isEmpty {
                 let c = f.intersection(snapshot.2).integral
-                if !c.isNull, c.width >= 320, c.height >= 220 { return c }
+                if !c.isNull, c.width >= 200, c.height >= 140 { return c }
             }
             return snapshot.2
         }()
@@ -753,12 +852,13 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
            !snapshot.1.isEmpty,
            rectsClose(snapshot.1, expectedRect, tol: 18),
            Date().timeIntervalSince(snapshot.5) < 0.75,
-           snapshot.3 >= min(actionMaxWidth, 640) {
+           snapshot.3 >= min(actionMaxWidth, 400) {
             let acquireMs = elapsedMs(since: t0)
             let isFoveatedFrame = !rectsClose(snapshot.1, snapshot.2, tol: 16)
+            let srcScale: CGFloat = isFoveatedFrame ? 2.0 : 1.0
             let actionSize = CoordinateMapper.alignedCaptureSize(
-                sourceWidth: Int(snapshot.1.width > 0 ? snapshot.1.width : CGFloat(snapshot.3)),
-                sourceHeight: Int(snapshot.1.height > 0 ? snapshot.1.height : CGFloat(snapshot.4)),
+                sourceWidth: Int(((snapshot.1.width > 0 ? snapshot.1.width : CGFloat(snapshot.3)) * srcScale).rounded()),
+                sourceHeight: Int(((snapshot.1.height > 0 ? snapshot.1.height : CGFloat(snapshot.4)) * srcScale).rounded()),
                 maxWidth: actionMaxWidth
             )
             let watchSize: (width: Int, height: Int, visualTokens: Int)? = watchMaxWidth > 0
@@ -888,7 +988,7 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
         let isFoveatedFrame: Bool
         if let f = focusRect {
             let clipped = f.intersection(fullBounds).integral
-            if !clipped.isNull, clipped.width >= 320, clipped.height >= 220, !rectsClose(clipped, fullBounds, tol: 16) {
+            if !clipped.isNull, clipped.width >= 200, clipped.height >= 140, !rectsClose(clipped, fullBounds, tol: 16) {
                 captureRect = clipped
                 isFoveatedFrame = true
             } else {
@@ -900,9 +1000,10 @@ public final class MacScreenCapture: NSObject, ScreenCapturer, SCStreamOutput, @
             isFoveatedFrame = false
         }
 
+        let shotScale: CGFloat = isFoveatedFrame ? 2.0 : 1.0
         let actionSize = CoordinateMapper.alignedCaptureSize(
-            sourceWidth: Int(captureRect.width),
-            sourceHeight: Int(captureRect.height),
+            sourceWidth: Int((captureRect.width * shotScale).rounded()),
+            sourceHeight: Int((captureRect.height * shotScale).rounded()),
             maxWidth: actionMaxWidth
         )
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)

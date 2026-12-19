@@ -62,6 +62,17 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
     /// without a final Q435B check. Defaults to `false` so Q435B always verifies at full resolution
     /// and reports concrete answers (e.g. prices/status) in `done(text)`.
     public var allowSparkScoreAutoComplete: Bool
+    /// When true, runs one resident SparkScore visual check (~140 ms) on Q435B's proposed `done()`
+    /// answer for lookup/price/status goals to catch hallucinations before displaying to the user.
+    public var enableDoneVerification: Bool
+    /// When true, checks live frontmost window & SCStream luma drift (~0.05 ms) right before
+    /// firing coordinate-sensitive clicks/drags, aborting stale actions if focus shifted mid-step.
+    public var enableFreshnessGuard: Bool
+    /// When true, probes local Chromium CDP (`127.0.0.1:<cdpPort>`) in <5 ms (0 ms cached miss)
+    /// for exact active tab URL, visible text, and DOM elements without Python/Playwright bloat.
+    public var enableCDPBridge: Bool
+    /// Localhost port for optional direct Chrome DevTools Protocol (default 9222).
+    public var cdpPort: Int
     /// When true, live speech partials can trigger an early first step while the user keeps talking.
     public var enableEarlyStart: Bool
     /// When true, physical mouse movement (> threshold), click, or Escape immediately cancels the run.
@@ -108,6 +119,10 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         enableSafetyGate: Bool = true,
         enableVisionWatch: Bool = true,
         allowSparkScoreAutoComplete: Bool = false,
+        enableDoneVerification: Bool = true,
+        enableFreshnessGuard: Bool = true,
+        enableCDPBridge: Bool = true,
+        cdpPort: Int = 9222,
         enableEarlyStart: Bool = true,
         enableHumanTakeover: Bool = true,
         enableContinuousCapture: Bool = true,
@@ -139,6 +154,10 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         self.enableSafetyGate = enableSafetyGate
         self.enableVisionWatch = enableVisionWatch
         self.allowSparkScoreAutoComplete = allowSparkScoreAutoComplete
+        self.enableDoneVerification = enableDoneVerification
+        self.enableFreshnessGuard = enableFreshnessGuard
+        self.enableCDPBridge = enableCDPBridge
+        self.cdpPort = cdpPort
         self.enableEarlyStart = enableEarlyStart
         self.enableHumanTakeover = enableHumanTakeover
         self.enableContinuousCapture = enableContinuousCapture
@@ -174,6 +193,10 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         self.enableSafetyGate = try c.decodeIfPresent(Bool.self, forKey: .enableSafetyGate) ?? d.enableSafetyGate
         self.enableVisionWatch = try c.decodeIfPresent(Bool.self, forKey: .enableVisionWatch) ?? d.enableVisionWatch
         self.allowSparkScoreAutoComplete = try c.decodeIfPresent(Bool.self, forKey: .allowSparkScoreAutoComplete) ?? d.allowSparkScoreAutoComplete
+        self.enableDoneVerification = try c.decodeIfPresent(Bool.self, forKey: .enableDoneVerification) ?? d.enableDoneVerification
+        self.enableFreshnessGuard = try c.decodeIfPresent(Bool.self, forKey: .enableFreshnessGuard) ?? d.enableFreshnessGuard
+        self.enableCDPBridge = try c.decodeIfPresent(Bool.self, forKey: .enableCDPBridge) ?? d.enableCDPBridge
+        self.cdpPort = try c.decodeIfPresent(Int.self, forKey: .cdpPort) ?? d.cdpPort
         self.enableEarlyStart = try c.decodeIfPresent(Bool.self, forKey: .enableEarlyStart) ?? d.enableEarlyStart
         self.enableHumanTakeover = try c.decodeIfPresent(Bool.self, forKey: .enableHumanTakeover) ?? d.enableHumanTakeover
         self.enableContinuousCapture = try c.decodeIfPresent(Bool.self, forKey: .enableContinuousCapture) ?? d.enableContinuousCapture
@@ -270,6 +293,18 @@ public struct TripleLindyConfig: Codable, Equatable, Sendable {
         }
         if let fwStr = env["TRIPLELINDY_FOVEA_WIDTH"], let fw = Int(fwStr), fw >= 512 {
             cfg.foveaCaptureWidth = fw
+        }
+        if let v = env["TRIPLELINDY_VERIFY_DONE"], ["0", "false", "no"].contains(v.lowercased()) {
+            cfg.enableDoneVerification = false
+        }
+        if let v = env["TRIPLELINDY_FRESHNESS_GUARD"], ["0", "false", "no"].contains(v.lowercased()) {
+            cfg.enableFreshnessGuard = false
+        }
+        if let v = env["TRIPLELINDY_CDP_BRIDGE"], ["0", "false", "no"].contains(v.lowercased()) {
+            cfg.enableCDPBridge = false
+        }
+        if let pStr = env["TRIPLELINDY_CDP_PORT"], let p = Int(pStr), p > 0 {
+            cfg.cdpPort = p
         }
         return cfg
     }

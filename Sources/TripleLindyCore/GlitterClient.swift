@@ -106,6 +106,11 @@ public struct ParsedToolCall: Equatable, Sendable {
             guard let url = stringArg(args["url"]) ?? stringArg(args["href"]), !url.isEmpty else { return nil }
             return .openURL(url: url)
 
+        case "run_in_terminal", "terminal", "term":
+            guard let cmd = stringArg(args["command"]) ?? stringArg(args["cmd"]),
+                  !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .runInTerminal(command: cmd)
+
         case "annotate":
             guard let x = intArg(args["x"]), let y = intArg(args["y"]) else { return nil }
             let w = max(16, min(1000, intArg(args["width"]) ?? 70))
@@ -117,6 +122,12 @@ public struct ParsedToolCall: Equatable, Sendable {
 
         case "clear_annotations", "clear":
             return .clearAnnotations
+
+        case "zoom", "zoom_screenshot":
+            guard let x = intArg(args["x"]), let y = intArg(args["y"]) else { return nil }
+            let w = max(120, min(900, intArg(args["width"]) ?? intArg(args["w"]) ?? 360))
+            let h = max(120, min(900, intArg(args["height"]) ?? intArg(args["h"]) ?? 280))
+            return .zoom(x: clampGrid(x), y: clampGrid(y), width: w, height: h)
 
         case "overview", "full_screen", "zoom_out":
             return .overview

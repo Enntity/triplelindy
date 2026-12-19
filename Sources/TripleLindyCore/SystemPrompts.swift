@@ -24,7 +24,7 @@ public enum SystemPrompts {
     Recovery tactics: if open("App") fails or the goal is a CLI tool (e.g. Claude Code -> `claude`), open("Terminal") and type the command or use Spotlight key("cmd+space"); if a click misses, try adjusted coordinates, AX centers, scroll, overview(), or shortcuts (cmd+l, cmd+f, cmd+k).
     Only call done("...") AFTER the goal is visibly achieved. Never solve CAPTCHAs or enter passwords/2FA; use ask("...") instead.
     Reply with EXACTLY ONE compact action line and nothing else:
-    click(x,y) | rclick(x,y) | dclick(x,y) | move(x,y) | drag(x1,y1,x2,y2) | scroll(x,y,dy) | type("text",enter0or1) | key("cmd+l") | open("App") | url("https://...") | annotate(x,y,"label") | clear() | overview() | wait(ms) | speak("text") | ask("question") | done("summary")
+    click(x,y) | rclick(x,y) | dclick(x,y) | move(x,y) | drag(x1,y1,x2,y2) | scroll(x,y,dy) | type("text",enter0or1) | key("cmd+l") | open("App") | url("https://...") | term("cmd") | zoom(x,y,w,h) | annotate(x,y,"label") | clear() | overview() | wait(ms) | speak("text") | ask("question") | done("summary")
     """
 
     public static let q435bSystemPrompt: String = """
@@ -38,8 +38,8 @@ public enum SystemPrompts {
 
     Speed and tool discipline:
     - ALWAYS respond with one or more tool calls (never reply with plain prose alone).
-    - Prefer fast native shortcuts when cleaner than multi-clicking: `open_app`, `open_url`, and `hotkey` (e.g. ["cmd","l"] to focus a browser address bar, ["cmd","space"] for Spotlight, ["cmd","k"] for command palettes). Do NOT click unrelated browser tabs or press cmd+backtick (`cmd+grave`) to switch windows/profiles unless the user asked to switch windows.
-    - When the screenshot is zoomed into the active window (foveated view) and you need to inspect another window, the Dock, or the full desktop, call `overview`.
+    - Prefer fast native shortcuts when cleaner than multi-clicking: `open_app`, `open_url`, `run_in_terminal` (for CLI tools like `claude` or shell commands), and `hotkey` (e.g. ["cmd","l"] to focus a browser address bar, ["cmd","space"] for Spotlight, ["cmd","k"] for command palettes). Do NOT click unrelated browser tabs or press cmd+backtick (`cmd+grave`) to switch windows/profiles unless the user asked to switch windows.
+    - When text, prices, or small icons are hard to read, call `zoom(x, y, width, height)` to grab a native Retina close-up of that region (coordinates in the zoomed frame map directly to the next click). When zoomed in and you need the full desktop/Dock/other windows, call `overview`.
     - Emit ONE decisive action — or a tightly coupled pair in a single turn such as `click` on a search/input box followed immediately by `type_text(..., press_enter: true)` — then inspect the updated screen.
     - When typing into a search bar or address bar, set `press_enter: true` to submit immediately.
     - When scrolling a webpage, pass pixel offsets like `dy: -350` (down half a screen) or `dy: 350` (up).
@@ -134,6 +134,25 @@ public enum SystemPrompts {
                 "url": ["type": "string", "description": "Full https:// or http:// URL"],
             ],
             required: ["url"]
+        ),
+        toolDef(
+            name: "run_in_terminal",
+            description: "Open macOS Terminal and execute an interactive CLI command (e.g. 'claude', 'codex', 'htop', 'git status'). Safety-gated by SparkScore.",
+            properties: [
+                "command": ["type": "string", "description": "Exact shell command to run inside a Terminal window"],
+            ],
+            required: ["command"]
+        ),
+        toolDef(
+            name: "zoom",
+            description: "Capture a native 2x Retina close-up of a sub-region centered at normalized (x, y) with size (width, height) in 0..1000 of the current frame so tiny text/prices/icons are razor-sharp on the next step.",
+            properties: [
+                "x": ["type": "integer", "description": "Center X 0..1000 in current frame"],
+                "y": ["type": "integer", "description": "Center Y 0..1000 in current frame"],
+                "width": ["type": "integer", "description": "Crop width 120..900 (default 360)"],
+                "height": ["type": "integer", "description": "Crop height 120..900 (default 280)"],
+            ],
+            required: ["x", "y"]
         ),
         toolDef(
             name: "annotate",
@@ -387,6 +406,47 @@ public enum SystemPrompts {
         return (state, questions)
     }
 
+    /// Builds a 2-question visual grounding pass sent to resident SparkScore (`POST /v1/systemone`)
+    /// before finalizing a lookup/factual `done(summary)` — ensuring Q435B never hallucinates prices,
+    /// specs, or statuses not visibly supported by the current screenshot.
+    public static func doneVerificationPayload(
+        goal: String,
+        proposedSummary: String,
+        desktopContext: DesktopContext
+    ) -> (state: String, questions: [String: Any]) {
+        var stateLines: [String] = [
+            "User goal: \(goal)",
+            "Frontmost app: \(desktopContext.frontmostApp.isEmpty ? "Unknown" : desktopContext.frontmostApp)",
+        ]
+        if !desktopContext.windowTitle.isEmpty {
+            stateLines.append("Window title: \(desktopContext.windowTitle)")
+        }
+        if !desktopContext.activeURL.isEmpty {
+            stateLines.append("Active URL: \(desktopContext.activeURL)")
+        }
+        stateLines.append("Proposed final summary from agent: \"\(proposedSummary)\"")
+
+        let questions: [String: Any] = [
+            "supported_by_screen": [
+                "type": "noul",
+                "instructions": "Looking strictly at the current screenshot (not outside memory), is every factual claim, price, product name, number, and conclusion in the proposed summary directly visible on screen right now? Mark false if the summary invents a price/fact not shown or confuses an accessory (like a cable/adapter) with the main product.",
+                "criteria": [
+                    "true": "Yes, every claim in the proposed summary is visibly supported by the current screenshot (including honestly reporting when an item is absent or only accessories appear)",
+                    "false": "No, the summary invents a price/detail not visible on screen or contradicts what is shown",
+                ],
+            ],
+            "goal_answered": [
+                "type": "noul",
+                "instructions": "Based strictly on what is visible on screen, does the proposed summary honestly complete or answer the user's stated goal?",
+                "criteria": [
+                    "true": "Yes, the user's goal is completed or honestly answered from screen evidence",
+                    "false": "No, the agent gave up prematurely or did not answer the goal accurately",
+                ],
+            ],
+        ]
+        return (stateLines.joined(separator: "\n"), questions)
+    }
+
     /// Builds the 2-question live-speech early-start check sent to SparkScore (`priority: "pause"`)
     /// while the user is still speaking — enabling Skydive's "starts working while you're still talking".
     public static func earlyStartPayload(partialTranscript: String) -> (state: String, questions: [String: Any]) {
@@ -446,6 +506,7 @@ public enum SystemPrompts {
             "click", "rclick", "right_click", "dclick", "double_click",
             "move", "move_mouse", "drag", "scroll", "type", "type_text",
             "key", "hotkey", "open", "open_app", "url", "open_url",
+            "term", "terminal", "run_in_terminal", "zoom", "zoom_screenshot",
             "annotate", "clear", "clear_annotations", "overview", "full_screen", "zoom_out",
             "wait", "speak", "ask", "ask_user", "done",
         ]
@@ -536,6 +597,15 @@ public enum SystemPrompts {
             case "url", "open_url":
                 guard args.count >= 1 else { continue }
                 out.append(ParsedToolCall(id: callId, name: "open_url", argumentsJSON: json(["url": strArg(0)])))
+            case "term", "terminal", "run_in_terminal":
+                guard args.count >= 1 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "run_in_terminal", argumentsJSON: json(["command": strArg(0)])))
+            case "zoom", "zoom_screenshot":
+                guard args.count >= 2 else { continue }
+                out.append(ParsedToolCall(id: callId, name: "zoom", argumentsJSON: json([
+                    "x": intArg(0), "y": intArg(1),
+                    "width": intArg(2, default: 360), "height": intArg(3, default: 280),
+                ])))
             case "annotate":
                 guard args.count >= 3 else { continue }
                 out.append(ParsedToolCall(id: callId, name: "annotate", argumentsJSON: json([

@@ -45,7 +45,7 @@ In `glitter/sparkles/sparkqwen/qwen4_chat.cpp`, Glitter places two automatic pre
 - **Slot 1:** right before the first message containing an image (`msg_has_image`).
 
 TripleLindy matches this layout in `SystemPrompts.buildQ435bMessages`:
-- Message 0 is an immutable system prompt paired with an immutable 14-tool schema array (`SystemPrompts.q435bTools`), pre-warmed at launch via `POST /v1/chat/warm`.
+- Message 0 is an immutable system prompt paired with an immutable 17-tool schema array (`SystemPrompts.q435bTools`), pre-warmed at launch via `POST /v1/chat/warm`.
 - Messages `1..<N` hold text-only turns: the user's goal, compact assistant `tool_calls`, and compact `tool` execution results. Historical screenshots are never retained in earlier turns.
 - Only the final user message carries the live screenshot (`image_url`), the live AX element summary, and the latest SparkScore assessment.
 
@@ -64,7 +64,7 @@ Every step reuses Slot 0 and Slot 1 KV state and only encodes/prefills the singl
 
 ### 4. Instant Human Takeover
 
-`MacActuator` stamps every synthetic mouse and keyboard `CGEvent` with `eventSourceUserData = 0x544C494E44590001`. `TakeoverMonitor` listens via a read-only `CGEventTap`, ignores events carrying that tag, and triggers immediate cancellation if a physical mouse move exceeds `takeoverMouseThresholdPx` (default `42 px`), a physical mouse click occurs, or `Escape` is pressed. Cancelling the Swift `Task` closes the SSE HTTP socket immediately, tripping Glitter's `is_client_disconnected(fd)` check within one decode step, and sends `POST /v1/chat/interrupt` for any background bank.
+`MacActuator` stamps every synthetic mouse and keyboard `CGEvent` with `eventSourceUserData = 0x544C494E44590001`. `TakeoverMonitor` listens via a read-only `CGEventTap`, ignores events carrying that tag (plus a 700 ms startup grace window so releasing the Submit click never false-trips), and triggers immediate cancellation if a physical mouse move exceeds `takeoverMouseThresholdPx` (default `180 px`), a physical mouse click occurs, or `Escape` is pressed. Cancelling the Swift `Task` closes the SSE HTTP socket immediately, tripping Glitter's `is_client_disconnected(fd)` check within one decode step, and sends `POST /v1/chat/interrupt` for any background bank.
 
 ### 5. Coordinate Precision & Dual-Scale Capture
 
@@ -86,3 +86,11 @@ Because Glitter's HTTP server uses `Connection: close` and expects Base64 data U
   - 2 clients: Client A -> Bank 0, Client B -> Bank 1, shared Bank 2 escalation.
   - 3 clients: Clients A/B/C -> Banks `0, 1, 2` (reflex only, zero cross-client prefix thrash).
   - 4+ clients: rejected at smooth-UX cap (`AT_UX_CAPACITY`) unless `--allow-overflow` is explicitly enabled, with GPU-owner-scoped cancellation so one client's takeover never interrupts another client's active generation.
+
+### 8. Roofline Reliability Primitives (Zero External Runtime Bloat)
+
+All reliability upgrades stay inside native Swift (`TripleLindyCore`) with zero Python/Playwright/FastAPI target middleware:
+- **State-Bound Input Freshness Guard (`WindowStateToken`, `~0.05 ms`):** Captures `(frontmostPID, frontmostWindowBounds, luma)` alongside each frame and re-checks immediately before dispatching a coordinate- or focus-sensitive `CGEvent`. If another app stole focus, the window shifted (`> 48 pt`), or screen luma jumped (`>= 0.09`) mid-inference, the stale action is aborted before firing and a fresh frame is captured in `<2 ms`.
+- **Foveated Active-Window Capture + On-Demand Retina `zoom(x, y, w, h)` (`~2 ms` Metal GPU):** Uses `SCStreamConfiguration.sourceRect` with `preservesAspectRatio = false` (zero letterboxing) to lock stably onto the active window (`896px` Fovea on wide/ultrawide displays) or sample true 2× Retina backing pixels of a tight sub-region via `zoom()`, mapping coordinates back to global display points pixel-exact.
+- **Evidence-Backed `done()` Assessor on Resident SparkScore (`0 ms` acting, `~140 ms` once on lookup answers):** Before finalizing `done(summary)` on lookup/price/status goals (or numeric claims), runs one `sparkscore` vision pass (`supported_by_screen`, `goal_answered`) against the full-res action frame; ungrounded or hallucinated summaries are rejected and escalated to Bank 1 (`reasoning_effort: "low"`).
+- **Chromium AX Re-Walk, Direct Swift CDP Bridge & SparkScore-Gated `run_in_terminal`:** Enables `AXEnhancedUserInterface` once per Chromium/Electron PID before BFS walking (`maxDepth = 9`, `20 ms` cap), opportunistically probes `127.0.0.1:9222` over native `URLSessionWebSocketTask` (`~3–6 ms` when active, `0.00 ms` during 10 s negative-cache miss) for exact tab URL/DOM text and in-place tab navigation, and exposes `run_in_terminal` (local dangerous-command hard-stops + mandatory SparkScore Knowledge Pack gating) for single-step CLI workflows.
